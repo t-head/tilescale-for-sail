@@ -1,0 +1,1071 @@
+#include "shape.h"
+#include "abi.h"
+template <int Shards>
+__device__ __forceinline__ void encode_packet(Args a, int part, U32 *dst) {
+    const int token = part / Shards;
+    const int shard = part % Shards;
+    const int lane = threadIdx.x % 32;
+    if (token < a.tokens) {
+        for (int g = shard * (H / 32 / Shards) + threadIdx.x / 32;
+             g < (shard + 1) * (H / 32 / Shards); g += blockDim.x / 32) {
+            float v = __bfloat162float(a.x[token * H + g * 32 + lane]);
+            BF scaled = __hmul(__float2bfloat16(__uint_as_float(warp_max(v))), __float2bfloat16(1.0f/6.0f));
+            unsigned ex = (__bfloat16_as_ushort(scaled) + 127u) >> 7;
+            quant_group(v, ex, reinterpret_cast<uint8_t*>(dst) + g * 16);
+            if (!lane) reinterpret_cast<uint8_t*>(dst + PACKED)[g] = ex;
+        }
+    }
+    if (shard == 0 && threadIdx.x < TOP) {
+        int slot = token * TOP + threadIdx.x;
+        dst[META + threadIdx.x] = token < a.tokens ? int(a.ids[slot]) : -1;
+        dst[META + TOP + threadIdx.x] = token < a.tokens ? __float_as_uint(a.weights[slot]) : 0;
+    }
+}
+
+template <int Shards>
+__device__ __forceinline__ void prepare_packet_part(Args a, int part) {
+    const int token = part / Shards;
+    int row = token;
+    if (use_double_packets(a)) {
+        // A fast rank can publish its next packet before a peer finishes
+        // consuming the current one. The next dispatch still waits for
+        // every peer, so the previous bank cannot be overwritten twice.
+        const auto *local = reinterpret_cast<const uint64_t *>(a.peers[a.rank]);
+        row += ((*local + 1) & 1) * a.capacity;
+    }
+    U32 *dst = a.send + row * STRIDE;
+    encode_packet<Shards>(a, part, dst);
+    if (a.peer_dispatch) __threadfence_system();
+}
+
+template <int Shards>
+__global__ void prepare(Args a) {
+    prepare_packet_part<Shards>(a, blockIdx.x);
+}
+
+// Multiple quantization groups share a warp without exchanging elements
+// between groups. Scale rounding and FP4 packing match the scalar encoder.
+template <int Values>
+__global__ void prepare_vector_packet(Args a) {
+    static_assert(Values == 2 || Values == 4);
+    constexpr int Lanes = 32 / Values, Groups = H / 32;
+    const int token = blockIdx.x, tid = threadIdx.x;
+    const int in_group = tid % Lanes;
+    U32 *dst = a.send + token * STRIDE;
+    if (token < a.tokens) {
+        for (int group = tid / Lanes; group < Groups; group += blockDim.x / Lanes) {
+            const BF *input = a.x + token * H + group * 32 + in_group * Values;
+            U32 words[Values / 2];
+            __builtin_memcpy(words, input, sizeof(words));
+            U32 largest = 0;
+            #pragma unroll
+            for (int i = 0; i < Values / 2; ++i) {
+                largest = max(largest, words[i] & 0x7fffu);
+                largest = max(largest, words[i] >> 16 & 0x7fffu);
+            }
+            #pragma unroll
+            for (int delta = Lanes / 2; delta; delta /= 2)
+                largest = max(largest, __shfl_xor_sync(0xffffffff, largest, delta));
+            const BF scale_bf = __hmul(__float2bfloat16(__uint_as_float(largest << 16)), __float2bfloat16(1.f / 6.f));
+            const unsigned exponent = (__bfloat16_as_ushort(scale_bf) + 127u) >> 7;
+            const float scale = __uint_as_float((254u - exponent) << 23);
+            uint8_t bytes[Values / 2];
+            #pragma unroll
+            for (int i = 0; i < Values / 2; ++i) {
+                const float lo = __uint_as_float(words[i] << 16) * scale;
+                const float hi = __uint_as_float(words[i] & 0xffff0000u) * scale;
+                bytes[i] = fp4pair(hi, lo);
+            }
+            auto *packed = reinterpret_cast<uint8_t *>(dst) + group * 16 + in_group * (Values / 2);
+            __builtin_memcpy(packed, bytes, sizeof(bytes));
+            if (!in_group) reinterpret_cast<uint8_t *>(dst + PACKED)[group] = exponent;
+        }
+    }
+    if (tid < TOP) {
+        const int slot = token * TOP + tid;
+        dst[META + tid] = token < a.tokens ? int(a.ids[slot]) : -1;
+        dst[META + TOP + tid] = token < a.tokens ? __float_as_uint(a.weights[slot]) : 0;
+    }
+}
+
+#include "histogram.h"
+__device__ __host__ __forceinline__ int peer_packet_offset(int capacity);
+
+// Dense decode reuses row_slot for its worklist. A group owns up to 32
+// rows at T=64 or 48 rows at T=256, including the expert's final group.
+constexpr int EXPERT_TILE_ROWS = 48, EXPERT_TILE_COLS = 128;
+constexpr int PairGroups = R * 256 * TOP / 32 + E;
+static_assert(256 * TOP * H <= 1 << PEER_OFFSET_BITS);
+struct PairWork {
+    int groups, next_up, next_down;
+    int tile[PairGroups];
+};
+static_assert(sizeof(PairWork) <= R * 64 * TOP * sizeof(int));
+
+__device__ __host__ __forceinline__ bool use_pair_work(const Args &a) {
+    return (a.capacity == 256 || a.capacity == 64) && a.direct_fc2 && !a.peer_dispatch;
+}
+
+#include "layout.h"
+__global__ void histogram_decode_compact(Args a) {
+    const int slots_per_rank = a.capacity * TOP;
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= R * slots_per_rank) return;
+    const int token = slot / TOP;
+    const int expert = int(a.recv[token * STRIDE + META + slot % TOP]) - a.rank * E;
+    if (unsigned(expert) < E) {
+        const int row = atomicAdd(a.counts + expert, 1);
+        // Direct FC2 returns through the peer window, so partial is free for this queue.
+        reinterpret_cast<int *>(a.partial)[expert * R * slots_per_rank + row] = slot;
+    }
+}
+
+template <int Capacity, int BlockRows>
+__global__ void layout_scatter_expert_decode(Args a) {
+    constexpr int Rows = 16;
+    const int expert = blockIdx.x, tid = threadIdx.x;
+    const int count = a.counts[expert];
+    __shared__ int tile_begin;
+    if (tid == 0) {
+        int first = 0, first_group = 0;
+        for (int j = 0; j < expert; ++j) {
+            first += (a.counts[j] + Rows - 1) / Rows;
+            first_group += (a.counts[j] + BlockRows - 1) / BlockRows;
+        }
+        tile_begin = first;
+        a.offset[expert] = first;
+        if (expert == E - 1) a.offset[E] = first + (count + Rows - 1) / Rows;
+        if (a.taken) a.taken[expert] += count;
+        auto &work = *reinterpret_cast<PairWork *>(a.row_slot);
+        const int groups = (count + BlockRows - 1) / BlockRows;
+        if (expert == 0) {
+            work.next_up = work.next_down = 0;
+            auto *peer = reinterpret_cast<char *>(a.peers[a.rank]);
+            if (!a.dma_dispatch) ++*reinterpret_cast<uint64_t *>(peer + peer_packet_offset(a.capacity));
+        }
+        if (expert == E - 1) work.groups = first_group + groups;
+        for (int g = 0; g < groups; ++g)
+            work.tile[first_group + g] = first + BlockRows / Rows * g;
+    }
+    __syncthreads();
+    constexpr int Slots = Capacity * TOP;
+    static_assert(sizeof(float) * H >= sizeof(int) * E * TOP);
+    const auto *rows = reinterpret_cast<const int *>(a.partial) + expert * R * Slots;
+    for (int row = tid; row < (count + Rows - 1) / Rows * Rows; row += blockDim.x) {
+        const int output = tile_begin * Rows + row;
+        if (row < count) {
+            const int slot = rows[row];
+            a.row_token[output] = slot / TOP;
+            if constexpr (Capacity == 256) {
+                const int rank = slot / Slots, element = slot % Slots;
+                a.source_slot[output] = (rank << PEER_OFFSET_BITS) | element;
+            } else {
+                a.source_slot[output] = slot;
+            }
+        } else {
+            a.row_token[output] = 0;
+            a.source_slot[output] = -1;
+        }
+        if (row % Rows == 0) a.tiles[output / Rows] = expert | (min(Rows, count - row) << 8);
+    }
+}
+
+// Use one thread per input assignment, then compact expert tiles in the same CTA.
+template <bool Peer, int MaxTokens = 4>
+__device__ __forceinline__ void route_tiny_decode_body(Args a, const U32 *const *packets) {
+    __shared__ int counts[64], offsets[E], experts[R * MaxTokens * TOP], ordinals[R * MaxTokens * TOP];
+    __shared__ int warp_tiles[2];
+    const int tid = threadIdx.x;
+    const int slots = R * a.capacity * TOP;
+    if (tid < 64) counts[tid] = 0;
+    __syncthreads();
+    if (tid < slots) {
+        const int token = tid / TOP;
+        const U32 *row;
+        if constexpr (Peer) {
+            row = packets[token / a.capacity] + (token % a.capacity) * STRIDE;
+        } else {
+            row = a.recv + token * STRIDE;
+        }
+        const auto *id = row + META + tid % TOP;
+        U32 physical;
+        if constexpr (Peer) {
+            asm volatile("ld.global.cg.b32 %0, [%1];" : "=r"(physical) : "l"(id) : "memory");
+        } else {
+            physical = *id;
+        }
+        int expert = int(physical) - a.rank * E;
+        experts[tid] = expert;
+        ordinals[tid] = unsigned(expert) < E ? atomicAdd(counts + expert, 1) : -1;
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int lane = tid % 32, warp = tid / 32;
+        const int own_tiles = (counts[tid] + 15) / 16;
+        int inclusive = own_tiles;
+        #pragma unroll
+        for (int delta = 1; delta < 32; delta *= 2) {
+            const int previous = __shfl_up_sync(0xffffffff, inclusive, delta);
+            if (lane >= delta) inclusive += previous;
+        }
+        // Save the warp totals for the cross-warp prefix and tile count.
+        if (lane == 31) warp_tiles[warp] = inclusive;
+        if (tid < E) offsets[tid] = inclusive - own_tiles;
+    }
+    __syncthreads();
+    if (tid < E) {
+        const int count = counts[tid];
+        const int first = offsets[tid] + (tid >= 32 ? warp_tiles[0] : 0);
+        const int end = first + (count + 15) / 16;
+        if (a.taken) a.taken[tid] += count;
+        if (tid == 0) a.offset[E] = warp_tiles[0] + warp_tiles[1];
+        for (int tile = first; tile < end; ++tile) {
+            // A direct projection consumes both the expert and the number
+            // of valid rows from the same tile descriptor.
+            const int rows = min(16, count - (tile - first) * 16);
+            a.tiles[tile] = a.direct_fc2 ? tid | (rows << 8) : tid;
+            if constexpr (Peer) {
+                if (a.direct_fc2 && a.capacity >= 4) a.ordinal[tile] = 0;
+            }
+        }
+        for (int row = first * 16 + count; row < end * 16; ++row) {
+            a.row_token[row] = 0;
+            if (a.direct_fc2) a.source_slot[row] = -1;
+        }
+    }
+    if (tid < slots) {
+        int row = ordinals[tid];
+        if (row >= 0) {
+            const int expert = experts[tid];
+            row += 16 * (offsets[expert] + (expert >= 32 ? warp_tiles[0] : 0));
+            a.row_token[row] = tid / TOP;
+            if (a.direct_fc2) a.source_slot[row] = tid;
+        }
+        a.row_slot[tid] = row;
+    }
+}
+
+__global__ void route_tiny_decode(Args a) {
+    route_tiny_decode_body<false>(a, nullptr);
+}
+
+#include "projection.h"
+
+#include "projection_pipeline.h"
+#include "decode_projection.h"
+#include "activation.h"
+
+using PeerAtomic = hggc::atomic_ref<uint64_t, hggc::thread_scope_system>;
+
+__device__ __forceinline__ uint64_t *peer_address(const Args &a, int rank) {
+    return reinterpret_cast<uint64_t *>(a.peers[rank]);
+}
+
+#include "peer_return.h"
+constexpr int ReturnSlabCols = 8 * THREADS;
+struct alignas(128) ReturnSlab {
+    U32 picks[TOP][ReturnSlabCols / 2];
+};
+
+__device__ __forceinline__ void prefetch_return_slab(ReturnSlab &dst, const BF *src) {
+    constexpr int Width = 64, Rows = TOP * ReturnSlabCols / Width;
+    if (threadIdx.x < 32)
+        tl::copy_2d_linear_b16<Width, Rows>(&dst, src, Width * sizeof(BF));
+    asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+}
+
+__device__ __forceinline__ void combine_return_slabs(Args a, const uint64_t *local, int token) {
+    constexpr int Slabs = H / ReturnSlabCols;
+    constexpr int SlabElements = 256 * TOP * ReturnSlabCols;
+    const auto *src = reinterpret_cast<const BF *>(local + 2 * RETURN_JOBS) + token * TOP * ReturnSlabCols;
+    __shared__ ReturnSlab buffers[2];
+    prefetch_return_slab(buffers[0], src);
+    prefetch_return_slab(buffers[1], src + SlabElements);
+
+    float weights[TOP];
+    unsigned int valid = 0;
+    #pragma unroll
+    for (int j = 0; j < TOP; ++j) {
+        weights[j] = a.weights[token * TOP + j];
+        valid |= unsigned(uint64_t(a.ids[token * TOP + j]) < E * R) << j;
+    }
+    for (int slab = 0; slab < Slabs; ++slab) {
+        if (slab + 1 < Slabs) wait_for_stage<1>();
+        else wait_for_stage<0>();
+        __syncthreads();
+        const auto &stage = buffers[slab & 1];
+        float lo[4] = {}, hi[4] = {};
+        #pragma unroll
+        for (int j = 0; j < TOP; ++j) {
+            if ((valid >> j) & 1) {
+                const auto data = reinterpret_cast<const uint4 *>(stage.picks[j])[threadIdx.x];
+                const U32 words[4] = {data.x, data.y, data.z, data.w};
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    lo[w] += __uint_as_float(words[w] << 16) * weights[j];
+                    hi[w] += __uint_as_float(words[w] & 0xffff0000u) * weights[j];
+                }
+            }
+        }
+        if (slab + 2 < Slabs) {
+            __syncthreads();
+            prefetch_return_slab(buffers[slab & 1], src + (slab + 2) * SlabElements);
+        }
+        BF *dst = a.out + token * H + slab * ReturnSlabCols + 8 * threadIdx.x;
+        if (reinterpret_cast<uintptr_t>(dst) % alignof(uint4) == 0) {
+            U32 packed[4];
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                packed[w] = U32(__bfloat16_as_ushort(__float2bfloat16(lo[w]))) |
+                            (U32(__bfloat16_as_ushort(__float2bfloat16(hi[w]))) << 16);
+            }
+            *reinterpret_cast<uint4 *>(dst) = {packed[0], packed[1], packed[2], packed[3]};
+        } else {
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                dst[2 * w] = __float2bfloat16(lo[w]);
+                dst[2 * w + 1] = __float2bfloat16(hi[w]);
+            }
+        }
+    }
+}
+
+template <int StripesPerCTA = 1, bool RequiredPeers = false>
+__global__ void finish_direct_fc2(Args a) {
+    constexpr int Cols = 2 * THREADS;
+    static_assert(H % (Cols * StripesPerCTA) == 0);
+    constexpr int BlocksPerToken = H / (Cols * StripesPerCTA);
+    const int token = blockIdx.x / BlocksPerToken;
+    auto *local = peer_address(a, a.rank);
+    if (threadIdx.x < R) {
+        auto *packet = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(local) + peer_packet_offset(a.capacity));
+        const uint64_t epoch = PeerAtomic(*packet).load(hggc::memory_order_relaxed);
+        if (!threadIdx.x) {
+            // FC2 has fenced peer result stores before this kernel starts.
+            // Publish from any admitted CTA, including on ranks with no tokens.
+            auto completion = PeerAtomic(*local);
+            if (completion.load(hggc::memory_order_relaxed) < epoch) {
+                completion.store(epoch, hggc::memory_order_release);
+            }
+        }
+        if (token < a.tokens) {
+            if constexpr (RequiredPeers) {
+                if (threadIdx.x < TOP) {
+                    const uint64_t expert = a.ids[token * TOP + threadIdx.x];
+                    if (expert < E * R) {
+                        auto *remote = peer_address(a, expert / E);
+                        while (PeerAtomic(*remote).load(hggc::memory_order_acquire) < epoch) {}
+                    }
+                }
+            } else {
+                auto *remote = peer_address(a, threadIdx.x);
+                while (PeerAtomic(*remote).load(hggc::memory_order_acquire) < epoch) {}
+            }
+        }
+    }
+    if (token >= a.tokens) return;
+    __syncthreads();
+
+    const int first = blockIdx.x % BlocksPerToken;
+    if constexpr (StripesPerCTA == 20) {
+        combine_return_slabs(a, local, token);
+    } else if constexpr (StripesPerCTA % 4 == 0) {
+        #pragma unroll 1
+        for (int stripe = 0; stripe < StripesPerCTA / 4; ++stripe)
+            combine_return_vector(a, local, token, first * (StripesPerCTA / 4) + stripe);
+    } else {
+        #pragma unroll 1
+        for (int stripe = 0; stripe < StripesPerCTA; ++stripe)
+            combine_return_tile(a, local, token, first * StripesPerCTA + stripe);
+    }
+}
+
+using ReturnWork = hggc::atomic_ref<int, hggc::thread_scope_device>;
+
+template <int KBlock = DECODE_K, bool BulkScales = false>
+__global__ void project_decode_overlap(Args a) {
+    constexpr int UpStripes = 2 * I / DECODE_COLS, DownStripes = H / DECODE_COLS;
+    const int tiles = a.offset[E];
+    __shared__ DecodeStage<KBlock> stages[2];
+    __shared__ int ticket;
+    auto &state = *a.decode_state;
+    if (use_fused_dispatch(a) && blockIdx.x == 0 && threadIdx.x == 0) {
+        state.next_dispatch = 0;
+        state.dispatched = 0;
+    }
+    for (;;) {
+        if (threadIdx.x == 0)
+            ticket = ReturnWork(state.next_fc1).fetch_add(1, hggc::memory_order_relaxed);
+        __syncthreads();
+        const int job = ticket;
+        if (job >= tiles * UpStripes) break;
+        project_decode_tile<false, false, true, KBlock, BulkScales>(a, job, stages);
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0)
+            ReturnWork(a.ordinal[job / UpStripes]).fetch_add(1, hggc::memory_order_acq_rel);
+    }
+    __syncthreads();
+
+    // All FC1 stripes have been claimed. The CTA owning a pending stripe
+    // does not need space for an additional CTA to finish it.
+    bool wrote = false;
+    for (;;) {
+        if (threadIdx.x == 0) {
+            const int job = ReturnWork(state.next_fc2).fetch_add(1, hggc::memory_order_relaxed);
+            if (job < tiles * DownStripes) {
+                auto ready = ReturnWork(a.ordinal[job / DownStripes]);
+                while (ready.load(hggc::memory_order_acquire) != UpStripes) {}
+            }
+            ticket = job;
+        }
+        __syncthreads();
+        const int job = ticket;
+        if (job >= tiles * DownStripes) break;
+        project_decode_tile<true, true, true, KBlock, BulkScales>(a, job, stages);
+        wrote = true;
+    }
+    if (wrote) __threadfence_system();
+}
+
+template <bool Down, int KBlock = DECODE_K>
+__global__ void project_decode_paired_worklist(Args a) {
+    constexpr int Stripes = (Down ? H : 2 * I) / DECODE_COLS;
+    auto &work = *reinterpret_cast<PairWork *>(a.row_slot);
+    if (a.offset[E] - work.groups <= 1) return;
+    const int limit = work.groups * Stripes;
+    auto &cursor = Down ? work.next_down : work.next_up;
+    union SharedStage {
+        DecodePairStage<KBlock> stages[2];
+        DecodeStage<KBlock> tail[2];
+    };
+    __shared__ SharedStage shared;
+    __shared__ int ticket;
+    bool wrote = false;
+    for (;;) {
+        if (threadIdx.x == 0)
+            ticket = ReturnWork(cursor).fetch_add(1, hggc::memory_order_relaxed);
+        __syncthreads();
+        const int index = ticket;
+        if (index >= limit) break;
+        const int tile = work.tile[index / Stripes];
+        const int job = tile * Stripes + index % Stripes;
+        const int expert = a.tiles[tile] & 0xff;
+        if (tile + 1 < a.offset[expert + 1])
+            project_decode_pair_tile<Down, true, true, true, true>(a, job, shared.stages);
+        else
+            project_decode_tile<Down, Down, true, KBlock, true, true>(a, job, shared.tail);
+        // Both projections finish reading shared stages before their epilogues.
+        // The ticket barrier at the top of the loop orders the next job.
+        wrote = true;
+    }
+    if constexpr (Down) if (wrote) __threadfence_system();
+}
+
+template <bool Down>
+__global__ void project_decode_single_worklist(Args a) {
+    constexpr int KBlock = 128, Stripes = (Down ? H : 2 * I) / DECODE_COLS;
+    auto &work = *reinterpret_cast<PairWork *>(a.row_slot);
+    const int tiles = a.offset[E];
+    if (tiles - work.groups > 1) return;
+    const int limit = tiles * Stripes;
+    auto &cursor = Down ? work.next_down : work.next_up;
+    __shared__ DecodeStage<KBlock> stages[2];
+    __shared__ int ticket;
+    bool wrote = false;
+    for (;;) {
+        if (threadIdx.x == 0) ticket = ReturnWork(cursor).fetch_add(1, hggc::memory_order_relaxed);
+        __syncthreads();
+        const int job = ticket;
+        if (job >= limit) break;
+        project_decode_tile<Down, Down, true, KBlock, true, true>(a, job, stages);
+        wrote = true;
+    }
+    if constexpr (Down) if (wrote) __threadfence_system();
+}
+
+struct ExpertDecodeStage {
+    alignas(128) U32 x[EXPERT_TILE_ROWS][DECODE_K / 8];
+    alignas(128) U32 w[EXPERT_TILE_COLS][DECODE_K / 8];
+    alignas(16) uint16_t ws[DECODE_K / 64][EXPERT_TILE_COLS];
+    alignas(8) uint16_t xs[EXPERT_TILE_ROWS][DECODE_K / 64];
+};
+
+__device__ __forceinline__ void prefetch_expert_activation(void *dst, const U32 *src, int live) {
+    const auto address = static_cast<U32>(__cvta_generic_to_shared(dst));
+    const U32 width = DECODE_K / 2, height = EXPERT_TILE_ROWS, one = 1, zero = 0;
+    const uint64_t pitch = I / 2, plane_pitch = pitch * live;
+    asm volatile(
+        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b8 "
+        "[%0], [%1], {%2,%3,%4}, {%2,%5,%4}, {%6,%7}, {%8,%8,%8}, %8;"
+        :: "r"(address), "l"(src), "r"(width), "r"(U32(live)), "r"(one), "r"(height),
+           "l"(pitch), "l"(plane_pitch), "r"(zero) : "memory");
+}
+
+constexpr int ExpertVectors = DECODE_K / 32;
+constexpr int ExpertThreads = EXPERT_TILE_ROWS / 16 * (EXPERT_TILE_COLS / 64) * 32;
+constexpr int ExpertCopies = (EXPERT_TILE_ROWS * ExpertVectors + ExpertThreads - 1) / ExpertThreads;
+
+struct ExpertOperands {
+    const U32 *weight;
+    const uint16_t *weight_scales;
+    const U32 *activation[ExpertCopies];
+    const uint16_t *activation_scales;
+};
+
+template <bool Down>
+__device__ __forceinline__ ExpertOperands expert_base_addresses(const Args &a, int row0, int expert, int col0, int live) {
+    constexpr int K = Down ? I : H, N = Down ? H : 2 * I;
+    const int tid = threadIdx.x;
+    ExpertOperands out{};
+    const int weight_row = tid / 32 * 64;
+    if (tid < EXPERT_TILE_COLS / 2)
+        out.weight = (Down ? a.w2 : a.w1) + (expert * N + col0 + weight_row) * (K / 8);
+    if (tid >= 128 && tid < 160)
+        out.weight_scales = (Down ? a.s2 : a.s1) + expert * (K / 64) * N + col0;
+    if constexpr (Down) {
+        if (tid < 32) out.activation[0] = a.act + row0 * (I / 8);
+        if (tid < live) out.activation_scales = a.asc + (row0 + tid) * (I / 64);
+    } else {
+        #pragma unroll
+        for (int copy = 0; copy < ExpertCopies; ++copy) {
+            const int i = tid + copy * ExpertThreads;
+            if (i < live * ExpertVectors) {
+                const int token = a.row_token[row0 + i / ExpertVectors];
+                out.activation[copy] = a.recv + token * STRIDE + i % ExpertVectors * 4;
+            }
+        }
+        if (tid < live) out.activation_scales = reinterpret_cast<const uint16_t *>(a.recv + a.row_token[row0 + tid] * STRIDE + PACKED);
+    }
+    return out;
+}
+
+template <bool Down, bool LoadWeight = true>
+__device__ __forceinline__ void prefetch_expert_decode(ExpertDecodeStage &stage, int k0, int live, const ExpertOperands &op) {
+    constexpr int K = Down ? I : H, N = Down ? H : 2 * I, Vectors = DECODE_K / 32;
+    const int tid = threadIdx.x;
+    if constexpr (LoadWeight) {
+        if (tid < EXPERT_TILE_COLS / 2) {
+            const int row = tid / 32 * 64;
+            async_weight_panel<64>(stage.w[row], op.weight + k0 / 8, K / 2);
+        }
+        if (tid >= 128 && tid < 160)
+            prefetch_decode_weight_scales<DECODE_K, EXPERT_TILE_COLS>(stage.ws[0], op.weight_scales + k0 / 64 * N, N * sizeof(uint16_t));
+    }
+    if constexpr (Down) {
+        if (tid < 32) prefetch_expert_activation(stage.x[0], op.activation[0] + k0 / 8, live);
+    } else {
+        #pragma unroll
+        for (int copy = 0; copy < ExpertCopies; ++copy) {
+            const int i = tid + copy * ExpertThreads;
+            if (i < live * Vectors) {
+                const int row = i / Vectors, vector = i % Vectors;
+                copy_decode_operand_async<16>(&stage.x[row][(vector ^ (row % Vectors)) * 4], op.activation[copy] + k0 / 8);
+            }
+        }
+    }
+    if (tid < live)
+        copy_decode_operand_async<8>(stage.xs[tid], op.activation_scales + k0 / 64);
+    asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+}
+
+template <bool Down>
+__device__ __forceinline__ void prefetch_first_weight_stage(ExpertDecodeStage &stage, const Args &a,
+                                                              int expert, int col0) {
+    constexpr int K = Down ? I : H, N = Down ? H : 2 * I;
+    const int tid = threadIdx.x;
+    if (tid < EXPERT_TILE_COLS / 2) {
+        const int row = tid / 32 * 64;
+        const auto *weight = (Down ? a.w2 : a.w1) + (expert * N + col0 + row) * (K / 8);
+        async_weight_panel<64>(stage.w[row], weight, K / 2);
+    }
+    if (tid >= 128 && tid < 160) {
+        const auto *scales = (Down ? a.s2 : a.s1) + expert * (K / 64) * N + col0;
+        prefetch_decode_weight_scales<DECODE_K, EXPERT_TILE_COLS>(stage.ws[0], scales, N * sizeof(uint16_t));
+    }
+    asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+}
+
+__device__ __forceinline__ U32 load_expert_decode_activation(
+    const ExpertDecodeStage &stage, int atom, int k, int lane, int live, U32 (&fragment)[4]) {
+    load_decode_fragment(decode_fragment_ptr(stage.x, atom, k, lane, live), fragment);
+    const U32 tmp = fragment[1];
+    fragment[1] = fragment[2];
+    fragment[2] = tmp;
+    const int row = atom * DECODE_ROWS + lane / 4 * 2;
+    const int lo = row < live ? row : 0, hi = row + 1 < live ? row + 1 : 0;
+    return U32(stage.xs[lo][k]) | (U32(stage.xs[hi][k]) << 16);
+}
+
+template <bool Swap>
+__device__ __forceinline__ void load_fp4_swizzled(const U32 *src, U32 (&fragment)[4]) {
+    const U32 address = static_cast<U32>(__cvta_generic_to_shared(src)) / 16;
+    asm volatile("ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4], %5, %6, %7;"
+         : "=r"(fragment[0]), "=r"(fragment[1]), "=r"(fragment[2]), "=r"(fragment[3])
+         : "r"(address), "r"(Swap ? 1u : 64u), "r"(Swap ? 64u : 1u), "r"(0u));
+}
+
+__device__ __forceinline__ U32 round_bf16_pair(float lo, float hi) {
+    return U32(__bfloat16_as_ushort(__float2bfloat16(lo))) |
+           (U32(__bfloat16_as_ushort(__float2bfloat16(hi))) << 16);
+}
+
+template <int P, int Atom>
+__device__ __forceinline__ uint4 transpose_warp_return(const float (&acc)[4][8], int lane) {
+    const U32 w0 = round_bf16_pair(acc[Atom][2 * P], acc[Atom][2 * P + 1]);
+    const U32 w1 = round_bf16_pair(acc[Atom][4 + 2 * P], acc[Atom][4 + 2 * P + 1]);
+    const U32 w2 = round_bf16_pair(acc[Atom + 1][2 * P], acc[Atom + 1][2 * P + 1]);
+    const U32 w3 = round_bf16_pair(acc[Atom + 1][4 + 2 * P], acc[Atom + 1][4 + 2 * P + 1]);
+    return tl::transpose_warp_words_4x4(w0, w1, w2, w3, lane);
+}
+
+template <int P>
+__device__ __forceinline__ void store_expert_warp_return(
+    const Args &a, int row0, int live, int col, int lane, const float (&acc)[4][8]) {
+    const int row = row0 + lane / 4 + P * 8;
+    const uint4 vectors[] = {transpose_warp_return<P, 0>(acc, lane),
+                             transpose_warp_return<P, 2>(acc, lane)};
+    if (row >= live) return;
+    const int packed = a.source_slot[row];
+    auto *peer = reinterpret_cast<uint64_t *>(a.peers[packed >> PEER_OFFSET_BITS]);
+    constexpr int Slab = 8 * THREADS;
+    static_assert(Slab % EXPERT_TILE_COLS == 0 && H % Slab == 0);
+    const int token_slot = packed & PEER_OFFSET_MASK;
+    const int slab_offset = col / Slab * 256 * TOP * Slab;
+    auto *dest = reinterpret_cast<BF *>(peer + 2 * RETURN_JOBS) +
+                 slab_offset + token_slot * Slab + col % Slab + (lane % 4) * 8;
+    #pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const auto &v = vectors[pair];
+        asm volatile("st.global.cg.v4.b32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(dest + pair * 32), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+    }
+}
+
+template <bool Down>
+__device__ __forceinline__ void project_expert_decode_tile(
+    const Args &a, int tile, int expert, int col0, ExpertDecodeStage (&stages)[2],
+    int base_slot, int limit, int &cursor, int &next, bool first_tile) {
+    constexpr int Stripes = (Down ? H : 2 * I) / EXPERT_TILE_COLS;
+    constexpr int KStages = (Down ? I : H) / DECODE_K;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    constexpr int WarpsN = EXPERT_TILE_COLS / 64;
+    const int col = (warp % WarpsN) * 64, first = warp / WarpsN;
+    const int tail = min(tile + EXPERT_TILE_ROWS / DECODE_ROWS, a.offset[expert + 1]) - 1;
+    const int live = (tail - tile) * DECODE_ROWS + (a.tiles[tail] >> 8);
+    const int row0 = tile * DECODE_ROWS;
+    // Warp pairs cover successive 16-row blocks and share the weight stage.
+    const auto operands = expert_base_addresses<Down>(a, row0, expert, col0, live);
+    float acc[4][8] = {};
+    if (first_tile)
+        prefetch_expert_decode<Down>(stages[base_slot], 0, live, operands);
+    else
+        prefetch_expert_decode<Down, false>(stages[base_slot], 0, live, operands);
+    prefetch_expert_decode<Down>(stages[base_slot ^ 1], DECODE_K, live, operands);
+    #pragma unroll 1
+    for (int step = 0; step < KStages; ++step) {
+        if (step + 1 < KStages || next < limit) wait_for_stage<1>();
+        else wait_for_stage<0>();
+        __syncthreads();
+        auto &stage = stages[base_slot ^ (step & 1)];
+        if (first * DECODE_ROWS < live) {
+            #pragma unroll
+            for (int k = 0; k < DECODE_K / 64; ++k) {
+                U32 activation[4], sa;
+                if constexpr (Down) {
+                    load_fp4_swizzled<true>(&stage.x[first * DECODE_ROWS][k * 8], activation);
+                    const int row = first * DECODE_ROWS + lane / 4;
+                    const int lo = row < live ? row : 0, hi = row + 8 < live ? row + 8 : 0;
+                    sa = U32(stage.xs[lo][k]) | (U32(stage.xs[hi][k]) << 16);
+                } else {
+                    sa = load_expert_decode_activation(stage, first, k, lane, live, activation);
+                }
+                const int b_row = col + (lane % 4) * 16 + (Down ? lane / 4 : lane / 4 * 2);
+                U32 sb;
+                if constexpr (Down)
+                    sb = U32(stage.ws[k][b_row]) | (U32(stage.ws[k][b_row + 8]) << 16);
+                else
+                    __builtin_memcpy(&sb, &stage.ws[k][b_row], sizeof(U32));
+                constexpr int IssueGroup = 2;
+                #pragma unroll
+                for (int offset = 0; offset < 4; offset += IssueGroup) {
+                    U32 fragments[IssueGroup][4];
+                    #pragma unroll
+                    for (int i = 0; i < IssueGroup; ++i) {
+                        const int atom = offset + i;
+                        if constexpr (Down)
+                            load_fp4_swizzled<false>(&stage.w[col + atom * 16][k * 8], fragments[i]);
+                        else
+                            load_decode_fragment(decode_fragment_ptr<DECODE_K, true>(stage.w, col / 16 + atom, k, lane), fragments[i]);
+
+                    }
+                    if (offset == 0) {
+                        mma<0>(acc[0], activation, fragments[0], sa, sb);
+                        mma<1>(acc[1], activation, fragments[1], sa, sb);
+                    } else {
+                        mma<2>(acc[2], activation, fragments[0], sa, sb);
+                        mma<3>(acc[3], activation, fragments[1], sa, sb);
+                    }
+                }
+            }
+        }
+        if (step + 3 == KStages && threadIdx.x == 0)
+            next = ReturnWork(cursor).fetch_add(1, hggc::memory_order_relaxed);
+        __syncthreads();
+        if (step + 2 < KStages) {
+            prefetch_expert_decode<Down>(stage, (step + 2) * DECODE_K, live, operands);
+        } else if (step + 2 == KStages && next < limit) {
+            // This stage is free after its final MMA. Read the next tile's
+            // first weight panel while the current tile consumes the other stage.
+            const auto &work = *reinterpret_cast<PairWork *>(a.row_slot);
+            const int next_tile = work.tile[next / Stripes];
+            prefetch_first_weight_stage<Down>(stage, a, a.tiles[next_tile] & 0xff,
+                                              next % Stripes * EXPERT_TILE_COLS);
+        }
+    }
+    if constexpr (Down) {
+        if (first * DECODE_ROWS < live) {
+            const int absolute_row = row0 + first * DECODE_ROWS;
+            store_expert_warp_return<0>(a, absolute_row, row0 + live, col0 + col, lane, acc);
+            store_expert_warp_return<1>(a, absolute_row, row0 + live, col0 + col, lane, acc);
+        }
+    } else if (first * DECODE_ROWS < live) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int row = row0 + first * DECODE_ROWS + lane / 4 * 2 + p;
+            const int group = (col0 + col) / 64;
+            decode_swiglu(a, row, group, lane, acc, p);
+        }
+    }
+}
+
+template <bool Down>
+__global__ void project_decode_expert_worklist(Args a) {
+    constexpr int Stripes = (Down ? H : 2 * I) / EXPERT_TILE_COLS;
+    constexpr int KStages = (Down ? I : H) / DECODE_K;
+    auto &work = *reinterpret_cast<PairWork *>(a.row_slot);
+    int &cursor = Down ? work.next_down : work.next_up;
+    const int limit = work.groups * Stripes;
+    __shared__ unsigned char storage[sizeof(ExpertDecodeStage) * 2 + 127];
+    const U32 address = static_cast<U32>(__cvta_generic_to_shared(storage));
+    auto &stages = *reinterpret_cast<ExpertDecodeStage (*)[2]>(storage + ((0u - address) & 127u));
+    __shared__ int ticket;
+    if (threadIdx.x == 0)
+        ticket = ReturnWork(cursor).fetch_add(1, hggc::memory_order_relaxed);
+    __syncthreads();
+    bool first_tile = true;
+    int index = ticket, base_slot = 0;
+    if (index >= limit) return;
+    do {
+        const int tile = work.tile[index / Stripes];
+        const int expert = a.tiles[tile] & 0xff;
+        project_expert_decode_tile<Down>(
+            a, tile, expert, index % Stripes * EXPERT_TILE_COLS,
+            stages, base_slot, limit, cursor, ticket, first_tile);
+        index = ticket;
+        base_slot ^= KStages & 1;
+        first_tile = false;
+    } while (index < limit);
+    if constexpr (Down) __threadfence_system();
+}
+
+template <int KBlock = DECODE_K>
+__global__ void project_decode_and_return(Args a) {
+    constexpr int Stripes = H / DECODE_COLS;
+    static_assert(DECODE_COLS == 2 * THREADS);
+    const int jobs = a.offset[E] * Stripes;
+    auto &state = *a.decode_state;
+    // The dispatch kernel has completed. Clear its counters for the next replay.
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        state.next_dispatch = 0;
+        state.dispatched = 0;
+    }
+    auto *local = peer_address(a, a.rank);
+    auto *packet = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(local) + peer_packet_offset(a.capacity));
+    __shared__ unsigned char storage[sizeof(DecodeStage<KBlock>) * 2 + 127];
+    __shared__ int ticket;
+    const U32 shared_address = static_cast<U32>(__cvta_generic_to_shared(storage));
+    auto &stages = *reinterpret_cast<DecodeStage<KBlock> (*)[2]>(storage + ((0u - shared_address) & 127u));
+    int done = 0;
+    for (;;) {
+        if (threadIdx.x == 0)
+            ticket = ReturnWork(state.next_fc2).fetch_add(1, hggc::memory_order_relaxed);
+        __syncthreads();
+        const int first = ticket;
+        if (first >= jobs) break;
+        project_decode_tile<true, true, true, KBlock>(a, first, stages);
+        ++done;
+        __syncthreads();
+    }
+
+    // Entering the return phase implies that every FC2 job has already
+    // been claimed by an admitted CTA. Producers never wait for consumers.
+    if (done != 0) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const auto prev = ReturnWork(state.fc2_done).fetch_add(done, hggc::memory_order_acq_rel);
+            if (prev + done == jobs) {
+                const uint64_t epoch = PeerAtomic(*packet).load(hggc::memory_order_relaxed);
+                PeerAtomic(*local).store(epoch, hggc::memory_order_release);
+            }
+        }
+    } else if (jobs == 0 && ticket == 0 && threadIdx.x == 0) {
+        const uint64_t epoch = PeerAtomic(*packet).load(hggc::memory_order_relaxed);
+        PeerAtomic(*local).store(epoch, hggc::memory_order_release);
+    }
+    __syncthreads();
+
+    const int outputs = a.tokens * Stripes;
+    for (;;) {
+        if (threadIdx.x == 0)
+            ticket = ReturnWork(state.next_output).fetch_add(1, hggc::memory_order_relaxed);
+        __syncthreads();
+        const int job = ticket;
+        if (job >= outputs) break;
+        const int token = job / Stripes;
+        if (threadIdx.x < TOP) {
+            const uint64_t expert = a.ids[token * TOP + threadIdx.x];
+            if (expert < E * R) {
+                const uint64_t epoch = PeerAtomic(*packet).load(hggc::memory_order_relaxed);
+                auto *remote = peer_address(a, expert / E);
+                while (PeerAtomic(*remote).load(hggc::memory_order_acquire) < epoch) {}
+            }
+        }
+        __syncthreads();
+        combine_return_tile(a, local, token, job % Stripes);
+        __syncthreads();
+    }
+}
+
+template <bool AlreadyPublished, int MaxTokens = 4>
+__device__ __forceinline__ void gather_packet_part(Args a, int part) {
+    // A new epoch uses the next dispatch bank when an empty rank may
+    // publish before peers finish reading its previous packet.
+    const auto *local = peer_address(a, a.rank);
+    const int offset = peer_packet_offset(a.capacity);
+    const uint64_t epoch = *local + 1;
+    const int bank = use_double_packets(a) ? (epoch & 1) * a.capacity * STRIDE : 0;
+    const int tid = threadIdx.x;
+    if (part == R) {
+        __shared__ const U32 *packets[R];
+        if (tid < R) {
+            auto *peer = peer_address(a, tid);
+            auto *published = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(peer) + offset);
+            while (PeerAtomic(*published).load(hggc::memory_order_acquire) < epoch) {}
+            packets[tid] = reinterpret_cast<U32 *>(published + 2) + bank;
+        }
+        __syncthreads();
+        if constexpr (AlreadyPublished) {
+            if (tid == 0) {
+                auto &state = *a.decode_state;
+                state.next_fc1 = 0;
+                state.next_fc2 = 0;
+                state.fc2_done = 0;
+                state.next_output = 0;
+            }
+        }
+        if constexpr (!AlreadyPublished) {
+            if (tid == 0 && a.direct_fc2 && a.capacity >= 4) {
+                a.decode_state->next_fc1 = 0;
+                a.decode_state->next_fc2 = 0;
+            }
+        }
+        route_tiny_decode_body<true, MaxTokens>(a, packets);
+        return;
+    }
+    auto *source = peer_address(a, part);
+    auto *published = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(source) + offset);
+    const U32 *packet = reinterpret_cast<U32 *>(published + 2) + bank;
+    if (tid == 0) {
+        if (!AlreadyPublished && part == a.rank) {
+            PeerAtomic(*published).store(epoch, hggc::memory_order_release);
+        } else {
+            while (PeerAtomic(*published).load(hggc::memory_order_acquire) < epoch) {}
+        }
+    }
+    __syncthreads();
+    U32 *dst = a.recv + part * a.capacity * STRIDE;
+    for (int i = tid; i < a.capacity * STRIDE / 4; i += blockDim.x) {
+        uint4 v;
+        asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(packet + i * 4) : "memory");
+        reinterpret_cast<uint4 *>(dst)[i] = v;
+    }
+}
+
+template <int MaxTokens = 4>
+__global__ void gather_peer_decode(Args a) {
+    gather_packet_part<false, MaxTokens>(a, blockIdx.x);
+}
+
+using DispatchCounter = hggc::atomic_ref<int, hggc::thread_scope_device>;
+
+template <int Shards>
+__global__ void prepare_and_gather(Args a) {
+    __shared__ int part;
+    auto &state = *a.decode_state;
+    if (threadIdx.x == 0) {
+        part = DispatchCounter(state.next_dispatch).fetch_add(1, hggc::memory_order_relaxed);
+    }
+    __syncthreads();
+    const int producers = a.capacity * Shards;
+    if (part < producers) {
+        prepare_packet_part<Shards>(a, part);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const auto finished = DispatchCounter(state.dispatched).fetch_add(1, hggc::memory_order_acq_rel);
+            if (finished + 1 == producers) {
+                auto *local = peer_address(a, a.rank);
+                auto *published = reinterpret_cast<uint64_t *>(
+                    reinterpret_cast<char *>(local) + peer_packet_offset(a.capacity));
+                PeerAtomic(*published).store(*local + 1, hggc::memory_order_release);
+            }
+        }
+    } else {
+        gather_packet_part<true>(a, part - producers);
+    }
+}
+
+extern "C" int ep8_init_peer_return(void *address, int capacity, int peer_dispatch, hggcStream_t stream) {
+    auto status = hggcMemsetAsync(address, 0, 2 * RETURN_JOBS * sizeof(uint64_t), stream);
+    if (status != hggcSuccess || !peer_dispatch) return status;
+    return hggcMemsetAsync(static_cast<char *>(address) + peer_packet_offset(capacity), 0, 16, stream);
+}
+
+extern "C" int ep8_gather(const Args *host, hggcStream_t stream) {
+    const int n = R + host->direct_fc2;
+    if (use_fused_dispatch(*host)) {
+        if (host->capacity == 4) prepare_and_gather<8><<<8 * host->capacity + n, 256, 0, stream>>>(*host);
+        else prepare_and_gather<4><<<4 * host->capacity + n, 256, 0, stream>>>(*host);
+    }
+    else if (host->capacity > 4)
+        gather_peer_decode<8><<<n, R * 8 * TOP, 0, stream>>>(*host);
+    else
+        gather_peer_decode<><<<n, 256, 0, stream>>>(*host);
+    return hggcGetLastError();
+}
+
+extern "C" int ep8_prepare(const Args *host, hggcStream_t stream) {
+    if (use_fused_dispatch(*host)) return hggcSuccess;
+    if (host->dma_dispatch && reinterpret_cast<uintptr_t>(host->x) % 8 == 0) {
+        prepare_vector_packet<4><<<host->capacity, 128, 0, stream>>>(*host);
+        return hggcGetLastError();
+    }
+    if (host->peer_dispatch || (host->direct_fc2 && host->capacity <= 32))
+        prepare<4><<<4 * host->capacity, 256, 0, stream>>>(*host);
+    else prepare<1><<<host->capacity, 256, 0, stream>>>(*host);
+    return hggcGetLastError();
+}
+__device__ __forceinline__ uint64_t *dispatch_epochs(const Args &a, int rank) {
+    return reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(peer_address(a, rank)) + peer_packet_offset(a.capacity));
+}
+
+// All peers finish reading the previous batch before copies enter the
+// fixed input window. A second rendezvous publishes this batch's copies.
+template <int Mailbox>
+__global__ void rendezvous_dma_dispatch(Args a) {
+    auto *local = dispatch_epochs(a, a.rank);
+    const uint64_t epoch = *peer_address(a, a.rank) + 1;
+    if (threadIdx.x == 0)
+        PeerAtomic(local[Mailbox]).store(epoch, hggc::memory_order_release);
+    __syncthreads();
+    auto *remote = dispatch_epochs(a, threadIdx.x);
+    while (PeerAtomic(remote[Mailbox]).load(hggc::memory_order_acquire) < epoch) {}
+}
+
+extern "C" int ep8_dispatch_dma_begin(const Args *host, hggcStream_t stream) {
+    rendezvous_dma_dispatch<1><<<1, R, 0, stream>>>(*host);
+    return hggcGetLastError();
+}
+
+extern "C" int ep8_dispatch_dma_end(const Args *host, hggcStream_t stream) {
+    rendezvous_dma_dispatch<0><<<1, R, 0, stream>>>(*host);
+    return hggcGetLastError();
+}
+
+extern "C" int ep8_compute(const Args *host, hggcStream_t stream, int decode_pipeline) {
+    Args a=*host;
+    int blocks=(R*a.capacity*TOP+THREADS-1)/THREADS;
+    if (a.peer_dispatch) {
+        if (!a.direct_fc2) route_tiny_decode<<<1, 256, 0, stream>>>(a);
+    } else {
+        hggcError_t status=hggcMemsetAsync(a.counts,0,E*sizeof(int),stream);
+        if(status!=hggcSuccess) return status;
+        if (use_pair_work(a)) {
+            histogram_decode_compact<<<blocks, THREADS, 0, stream>>>(a);
+            if (a.capacity == 256)
+                layout_scatter_expert_decode<256, EXPERT_TILE_ROWS><<<E, 64, 0, stream>>>(a);
+            else
+                layout_scatter_expert_decode<64, 32><<<E, 64, 0, stream>>>(a);
+        } else {
+            histogram<<<blocks,THREADS,0,stream>>>(a);
+            layout<<<1, 64, 0, stream>>>(a);
+            scatter_indices<<<blocks, THREADS, 0, stream>>>(a);
+        }
+    }
+    if (decode_pipeline) {
+        // Eight blocks per SM on the reference 39-SM PPU.
+        constexpr int blocks = 312;
+        if (a.direct_fc2) {
+            if (a.peer_dispatch && a.capacity >= 4) {
+                // Three resident CTAs per SM on a 39-SM PPU.
+                if (a.capacity == 4)
+                    project_decode_overlap<128, true><<<234, THREADS, 0, stream>>>(a);
+                else
+                    project_decode_overlap<><<<117, THREADS, 0, stream>>>(a);
+            } else if (!a.peer_dispatch && a.capacity >= 64) {
+                if (a.capacity == 64) {
+                    project_decode_single_worklist<false><<<312, THREADS, 0, stream>>>(a);
+                    project_decode_paired_worklist<false, 128><<<234, THREADS, 0, stream>>>(a);
+                    project_decode_single_worklist<true><<<312, THREADS, 0, stream>>>(a);
+                    project_decode_paired_worklist<true, 128><<<234, THREADS, 0, stream>>>(a);
+                } else if (use_pair_work(a)) {
+                    project_decode_expert_worklist<false><<<156, 192, 0, stream>>>(a);
+                    project_decode_expert_worklist<true><<<156, 192, 0, stream>>>(a);
+                } else {
+                    project_decode_pairs<false, true><<<blocks, THREADS, 0, stream>>>(a);
+                    project_decode_pairs<true, true><<<blocks, THREADS, 0, stream>>>(a);
+                }
+            } else if (a.capacity <= 2) {
+                // Half-size K stages let short decode batches keep more expert stripes resident.
+                constexpr int small_k = 128;
+                project_decode<false, false, true, small_k><<<blocks, THREADS, 0, stream>>>(a);
+                if (use_fused_decode(a))
+                    project_decode_and_return<small_k><<<blocks, THREADS, 0, stream>>>(a);
+                else
+                    project_decode<true, true, true, small_k><<<blocks, THREADS, 0, stream>>>(a);
+            } else {
+                project_decode<false, false, true><<<blocks, THREADS, 0, stream>>>(a);
+                project_decode<true, true, true><<<blocks, THREADS, 0, stream>>>(a);
+            }
+        } else if (a.capacity >= 128) {
+            project_decode_pairs<false><<<blocks, THREADS, 0, stream>>>(a);
+            project_decode_pairs<true><<<blocks, THREADS, 0, stream>>>(a);
+        } else {
+            project_decode<false><<<blocks, THREADS, 0, stream>>>(a);
+            project_decode<true><<<blocks, THREADS, 0, stream>>>(a);
+        }
+    } else {
+        project<false><<<1024,THREADS,0,stream>>>(a);
+        activate<<<1024,THREADS,0,stream>>>(a);
+        project<true><<<1024,THREADS,0,stream>>>(a);
+    }
+    if (a.direct_fc2) {
+        if (!a.peer_dispatch) {
+            constexpr int stripes = 4;
+            const int blocks = a.capacity * (H / (2 * THREADS * stripes));
+            if (a.capacity == 256) finish_direct_fc2<20, true><<<a.capacity, THREADS, 0, stream>>>(a);
+            else if (a.capacity >= 64) finish_direct_fc2<stripes, true><<<blocks, THREADS, 0, stream>>>(a);
+            else finish_direct_fc2<stripes><<<blocks, THREADS, 0, stream>>>(a);
+        } else if (!use_fused_decode(a)) {
+            finish_direct_fc2<><<<a.capacity * (H / (2 * THREADS)), THREADS, 0, stream>>>(a);
+        }
+    } else if (a.peers) {
+        combine_peer_decode<<<RETURN_JOBS, THREADS, 0, stream>>>(a);
+    } else {
+        combine<<<R*a.capacity,256,0,stream>>>(a);
+    }
+    return hggcGetLastError();
+}

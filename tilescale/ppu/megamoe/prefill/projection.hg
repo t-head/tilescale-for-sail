@@ -1,0 +1,311 @@
+#define DG_MEGAMOE_OWNER_MODE W4_DOWN
+#define DG_MEGAMOE_OWNER_READER_OPT W4_DOWN
+#define DG_MEGAMOE_SPLIT_SYNC W4_SPLIT_COMBINE
+#include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
+#include <array>
+
+namespace prefill_detail {
+namespace dg = deep_gemm;
+
+// Double-buffered 2-column pipelined TopK weighted reduction preserving exact sum order 0..5.
+template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote,
+          int kThreads, int kColumnSplits = 1>
+__device__ __forceinline__ void moe_reduce_token_pipe(
+        const __ppu_bfloat16* __restrict__ input,
+        __ppu_bfloat16* __restrict__ output,
+        const int64_t (&slots)[kTopK], const float (&weights)[kTopK],
+        const bool (&remote_slots)[kTopK], int token, int column_part, unsigned int reduce_thread) {
+    constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
+    constexpr int kStride = kThreads * kVector;
+    constexpr int kColumns = kHidden / kColumnSplits;
+    constexpr int kIters = kColumns / kStride;
+    static_assert(kColumns % kStride == 0 && kIters >= 1);
+
+    const int col_base = column_part * kColumns + static_cast<int>(reduce_thread) * kVector;
+    auto load_col = [&](int col, int4 (&dst)[kTopK]) {
+        #pragma unroll
+        for (int index = 0; index < kTopK; ++index) {
+            if constexpr (kCheckInvalid) {
+                if (slots[index] < 0) continue;
+            }
+            dst[index] = dg::moe_reduce_load<kBulkRemote>(
+                input + slots[index] * kHidden + col, remote_slots[index]);
+        }
+    };
+    auto consume_col = [&](int col, const int4 (&src)[kTopK]) {
+        float accumulator[kVector] = {0.0f};
+        #pragma unroll
+        for (int index = 0; index < kTopK; ++index) {
+            if constexpr (kCheckInvalid) {
+                if (slots[index] < 0) continue;
+            }
+            const int4 packed = src[index];
+            const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
+            #pragma unroll
+            for (int lane = 0; lane < kVector; ++lane) {
+                accumulator[lane] += __bfloat162float(values[lane]) * weights[index];
+            }
+        }
+        int4 packed_output;
+        auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed_output);
+        #pragma unroll
+        for (int pair = 0; pair < kVector / 2; ++pair) {
+            pairs[pair] = __floats2bfloat162_rn(
+                accumulator[2 * pair], accumulator[2 * pair + 1]);
+        }
+        dg::tix::store_bf16x8<kOutputAligned>(
+            output + static_cast<int64_t>(token) * kHidden + col, packed_output);
+    };
+
+    if constexpr (kIters == 1) {
+        int4 buf[kTopK];
+        load_col(col_base, buf);
+        consume_col(col_base, buf);
+    } else {
+        int4 buf[2][kTopK];
+        load_col(col_base, buf[0]);
+        #pragma unroll
+        for (int it = 0; it < kIters; ++it) {
+            if (it + 1 < kIters) {
+                load_col(col_base + (it + 1) * kStride, buf[(it + 1) & 1]);
+            }
+            consume_col(col_base + it * kStride, buf[it & 1]);
+        }
+    }
+}
+
+struct RouteItem {
+    float weight;
+    int kind;  // -1 masked, 0 local/normal, 1 remote bulk
+};
+
+template <int kThreads, int kSplits, int kGroup, int kRanks, int kLocalExperts>
+__device__ __forceinline__ void combine_early_wait(
+        const dg::layout::MegaMoESignals* state,
+        const dg::layout::SymBuffer<kRanks>& scatter,
+        const dg::MegaMoEReduceParams& out,
+        int64_t capacity,
+        uint32_t epoch,
+        char* workspace) {
+    constexpr unsigned kGroups = kThreads / kGroup;
+    static_assert(kThreads % kGroup == 0 && kGroup % 32 == 0);
+    const unsigned tasks = static_cast<unsigned>(out.tokens) * kSplits;
+    if (gridDim.x == 1 || epoch == 0) {
+        if (blockIdx.x && blockIdx.x * kGroups >= tasks) return;
+        dg::comm::rank_barrier<kRanks, true>(state->scatter_arrivals, epoch,
+                                             reinterpret_cast<uint32_t*>(workspace));
+        const uint64_t mask = *reinterpret_cast<const uint64_t*>(workspace);
+        dg::moe_reduce_dispatch<true, 6, 5120, kThreads, kSplits, kGroup>(
+            scatter.template get_base_ptr<const __ppu_bfloat16*>(),
+            out.ids, out.weights, static_cast<__ppu_bfloat16*>(out.output),
+            static_cast<int>(capacity), kLocalExperts, scatter.rank_idx, out.tokens, mask);
+        return;
+    }
+
+    // CTA 0 always drains ALL peers so FC1(epoch+1) never reuses dispatch inputs early.
+    if (blockIdx.x == 0) {
+        dg::comm::rank_barrier<kRanks, true>(state->scatter_arrivals, epoch,
+                                             reinterpret_cast<uint32_t*>(workspace));
+        return;
+    }
+
+    auto* routes = reinterpret_cast<RouteItem*>(workspace);
+    const unsigned group = __ppu_read_firstlane(threadIdx.x / kGroup);
+    const unsigned lane = threadIdx.x % kGroup;
+    const unsigned stride = (gridDim.x - 1) * kGroups;
+    const auto* src = scatter.template get_base_ptr<const __ppu_bfloat16*>();
+    auto* dst = static_cast<__ppu_bfloat16*>(out.output);
+
+    for (unsigned base = (blockIdx.x - 1) * kGroups; base < tasks; base += stride) {
+        const unsigned i = threadIdx.x;
+        const unsigned task = base + i / 6;
+        if (i < kGroups * 6 && task < tasks) {
+            const unsigned pos = (task / kSplits) * 6 + i % 6;
+            const int expert = static_cast<int>(__ldg(out.ids + pos));
+            RouteItem item{0.0f, -1};
+            if (expert >= 0) {
+                const unsigned owner = static_cast<unsigned>(expert) / kLocalExperts;
+                item.weight = __ldg(out.weights + pos);
+                uint32_t flag;
+                do {
+                    flag = dg::tix::ld_ready_flag_uncached(state->scatter_arrivals + owner);
+                } while ((flag >> 1) != epoch);
+                item.kind = (owner != scatter.rank_idx) && (flag & 1u);
+            }
+            routes[i] = item;
+        }
+        __syncthreads();
+        const unsigned work = base + group;
+        if (work < tasks) {
+            const unsigned token = work / kSplits;
+            const unsigned part = work % kSplits;
+            int64_t slots[6];
+            float weights[6];
+            bool bulk[6];
+            bool valid = true;
+            const RouteItem* r = routes + group * 6;
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                const RouteItem item = r[k];
+                valid &= item.kind >= 0;
+                slots[k] = item.kind >= 0 ? static_cast<int64_t>(k) * capacity + token : -1;
+                weights[k] = item.weight;
+                bulk[k] = item.kind == 1;
+            }
+            if (valid) {
+                moe_reduce_token_pipe<false, true, 6, 5120, true, kGroup, kSplits>(
+                    src, dst, slots, weights, bulk, static_cast<int>(token), static_cast<int>(part), lane);
+            } else {
+                moe_reduce_token_pipe<true, true, 6, 5120, true, kGroup, kSplits>(
+                    src, dst, slots, weights, bulk, static_cast<int>(token), static_cast<int>(part), lane);
+            }
+        }
+        if (base + stride < tasks) __syncthreads();
+    }
+}
+
+
+}  // namespace prefill_detail
+
+namespace {
+namespace dg = deep_gemm;
+constexpr int R = W4_RANKS, G = W4_G, H = 5120, I = 2304, T = W4_T, Top = 6;
+constexpr int N = W4_DOWN ? H : 2 * I, K = W4_DOWN ? I / 2 : H / 2;
+constexpr int Pool = R * T * Top;
+constexpr int M = W4_DOWN ? Pool : R * T;
+constexpr int Copies = W4_COPY;
+using Op = dg::MegaMoEMxfp4Kernel<
+    N, K, W4_BM, W4_BN, W4_BK, W4_WM, W4_WN, G, W4_STAGES, R,
+    W4_DOWN ? dg::MegaMoEPhaseKind::Linear2 : dg::MegaMoEPhaseKind::Linear1,
+    Copies, W4_DOWN ? 0 : W4_STRIPE, W4_DOWN ? 1 : T, W4_DOWN ? 1 : Top,
+    !W4_DOWN, false, W4_PIPE, dg::GatedActivation::SwiGLU, true, true, false>;
+using Kernel = Op::Kernel;
+static_assert(sizeof(Kernel::MainloopArguments) == 112);
+static_assert(sizeof(Kernel::EpilogueParams) == (W4_DOWN ? 112 : 152));
+static_assert(sizeof(Kernel::SchedulerParams) == (W4_DOWN ? 16 : 656));
+constexpr int Threads = Kernel::MaxThreadsPerBlock;
+constexpr int Bytes = Kernel::SharedStorageSize;
+
+#if W4_DOWN && W4_SPLIT_COMBINE
+constexpr int CombineThreads = 256;
+constexpr int CombineGroup = (W4_GROUP > 0 && W4_GROUP <= CombineThreads) ? W4_GROUP : 128;
+__global__ __launch_bounds__(CombineThreads, 4)
+void combine_fast_kernel(const dg::layout::MegaMoESignals* state,
+                         dg::layout::SymBuffer<R> scatter,
+                         dg::MegaMoEReduceParams output) {
+    __shared__ __align__(16) char workspace[sizeof(prefill_detail::RouteItem) * 6 * (CombineThreads / CombineGroup) + 16];
+    const uint32_t epoch = dg::comm::resolve_fused_round_generation(*state);
+    prefill_detail::combine_early_wait<CombineThreads, W4_SPLITS, CombineGroup, R, G>(
+        state, scatter, output, T, epoch, workspace);
+}
+#endif
+
+#if W4_DOWN
+auto func = dg::sm89_fp4_fp4_mega_moe_l2<Kernel, R, Top, H, G, W4_SPLITS, W4_GROUP, true>;
+#else
+auto func = dg::sm89_fp4_fp4_mega_moe_l1<Kernel>;
+#endif
+
+using Addresses = std::array<int64_t, R>;
+using Workspace = dg::layout::MegaMoEBuffer;
+const Workspace layout(R, G * R, T, Top, H, I);
+
+Kernel::MainloopArguments arguments(uint8_t* a, uint16_t* sf, const void* w, const void* ws) {
+    Kernel::MainloopArguments args{};
+    args.problem_shape = cute::make_shape(int(M), int(N), int(K));
+    args.ptr_A = reinterpret_cast<decltype(args.ptr_A)>(a);
+    args.ptr_B = reinterpret_cast<decltype(args.ptr_B)>(w);
+    args.ptr_scale_A = sf;
+    args.ptr_scale_B = static_cast<const uint16_t*>(ws);
+    cute::get<0>(args.dA) = K;
+    cute::get<0>(args.dB) = K;
+    cute::get<1>(args.dSFA) = Pool;
+    cute::get<1>(args.dSFB) = N;
+    return args;
+}
+}  // namespace
+
+extern "C" int w4_prepare(int* limits, int64_t* offsets) {
+    limits[0] = Threads;
+    limits[1] = Bytes;
+    auto rc = hggcFuncSetAttribute((const void*)func, hggcFuncAttributeMaxDynamicSharedMemorySize, Bytes);
+    if (rc != hggcSuccess) return int(rc);
+    rc = hggcOccupancyMaxActiveBlocksPerMultiprocessor(limits + 2, (const void*)func, Threads, Bytes);
+    offsets[0] = layout.bytes;
+    offsets[1] = layout.dispatch_data.offset;
+    offsets[2] = layout.topk_idx.offset;
+    offsets[3] = layout.topk_weights.offset;
+    offsets[4] = layout.l2_acts.offset;
+    offsets[5] = layout.l2_acts_sf.offset;
+    return int(rc);
+}
+
+extern "C" int w4_run(hggcStream_t stream, int blocks, int rank, int tokens, float limit,
+                      const Addresses* peers, const void* w, const void* ws, void* y, int32_t* counts) {
+    auto* base = reinterpret_cast<uint8_t*>((*peers)[rank]);
+    auto* signals = reinterpret_cast<dg::layout::MegaMoESignals*>(base);
+    auto* table = layout.grouped_layout.data<int>(base);
+    auto* rows = table + 4 * (1 + layout.blocks);
+    auto* src = layout.src_info.data<dg::layout::TokenSrcMetadata>(base);
+    auto* act2 = layout.l2_acts.data(base);
+    auto* sf2 = layout.l2_acts_sf.data<uint16_t>(base);
+    dg::MegaMoEReplicaWeights replicas{};
+    Kernel::EpilogueParams ep{};
+    Kernel::SchedulerParams sched{};
+    sched.grouped_layout = rows;
+    sched.shape_m = M;
+#if W4_DOWN
+    auto mm = arguments(act2, sf2, w, ws);
+    ep.src_info = src;
+    ep.masked_m = rows;
+    ep.token_capacity = T;
+    dg::layout::SymBuffer<R> scatter(*peers, rank);
+    scatter.base += layout.scatter_storage.offset;
+    dg::MegaMoEReduceParams reduction{
+        layout.topk_idx.data<int64_t>(base), layout.topk_weights.data<float>(base), y, tokens};
+    void* params[] = {&mm, &ep, &sched, &signals, &scatter, &reduction, &replicas};
+#else
+    auto mm = arguments(layout.local_data.data(base), layout.local_sfa.data<uint16_t>(base), w, ws);
+    ep.ptr_D = act2;
+    ep.ptr_SFD = sf2;
+    ep.shape_m = Pool;
+    ep.activation = limit;
+    cute::get<0>(ep.dD) = N;
+    sched.copy_grouped_layout = table;
+    sched.local_data_buf = layout.local_data.data(base);
+    sched.local_sfa_buf = layout.local_sfa.data<uint16_t>(base);
+    sched.expert_rank_prefix = layout.expert_rank_prefix.data<uint32_t>(base);
+    sched.expert_base = layout.expert_base.data<uint32_t>(base);
+    sched.copy_ready_flags = layout.copy_ready.data<uint32_t>(base);
+    sched.sym_buffer = dg::layout::SymBuffer<>(*peers, rank);
+    sched.staging = layout.staging;
+    sched.dispatch_data = layout.dispatch_data.data(base);
+    sched.dispatch_token_topk = layout.staging_tokens[0].data<uint32_t>(base);
+    sched.src_info = src;
+    sched.num_copy_blocks = Copies;
+    sched.cumulative_local_expert_recv_stats = counts;
+    void* params[] = {&mm, &ep, &sched, &signals, &replicas};
+#endif
+    auto rc = hggcLaunchKernel((const void*)func, dim3(blocks), dim3(Threads), params, Bytes, stream);
+    return int(rc);
+}
+
+#if W4_DOWN && W4_SPLIT_COMBINE
+extern "C" int w4_combine(hggcStream_t stream, int max_ctas, int rank, int tokens,
+                          const Addresses* peers, void* y) {
+    auto* base = reinterpret_cast<uint8_t*>((*peers)[rank]);
+    auto* signals = reinterpret_cast<dg::layout::MegaMoESignals*>(base);
+    dg::layout::SymBuffer<R> scatter(*peers, rank);
+    scatter.base += layout.scatter_storage.offset;
+    dg::MegaMoEReduceParams reduction{
+        layout.topk_idx.data<int64_t>(base), layout.topk_weights.data<float>(base), y, tokens};
+    constexpr int Groups = CombineThreads / CombineGroup;
+    int need = (tokens * W4_SPLITS + Groups - 1) / Groups + 1;  // +1 for CTA 0 global barrier
+    int cap = max_ctas > 0 ? max_ctas : (39 * 4);
+    int ctas = need < cap ? need : cap;
+    if (ctas < 2 && cap != 1) ctas = 2;
+    void* next[] = {&signals, &scatter, &reduction};
+    auto rc = hggcLaunchKernel((const void*)combine_fast_kernel, dim3(ctas), dim3(CombineThreads), next, 0, stream);
+    return int(rc);
+}
+#endif

@@ -1,0 +1,479 @@
+#include "peer.h"
+#include <hggc_bf16.h>
+#include <hggc_fp8.h>
+
+using BF = __ppu_bfloat16;
+using tilescale::Interval;
+
+__global__ void transfer(uint8_t **peers, uint8_t *local, uint64_t **signals,
+                         int pe, int bytes, int op, int src, int epoch) {
+  using namespace tilescale;
+  if (op == 0)
+    put_nbi(peers, pe, local, bytes);
+  else if (op == 1)
+    get_nbi(local, peers, pe, bytes);
+  else if (op == 2)
+    put_signal(peers, pe, local, bytes, signals[pe] + src, epoch);
+  else if (op == 3)
+    wait_until(signals[src] + pe, epoch);
+  else
+    team_sync(signals, src, bytes);
+}
+
+extern "C" int move_bytes(hggcStream_t s, uint8_t **peers, uint8_t *local,
+                          uint64_t **flags, int pe, int bytes, int op, int rank,
+                          int epoch) {
+  transfer<<<1, 256, 0, s>>>(peers, local, flags, pe, bytes, op, rank, epoch);
+  return hggcGetLastError();
+}
+
+// Each source owns its own range on every destination, including duplicate
+// top-k choices. No remote atomics or host size exchange are required.
+__global__ void send_rows(const BF *x, const int64_t *ids, uint8_t **data,
+                          int **tags, const uint8_t *pre, const uint8_t *scales,
+                          uint64_t *trace, int stride, int slots, int top,
+                          int width, int experts, int rank, int world,
+                          int mode) {
+  Interval time(trace, 0, stride);
+  int slot = blockIdx.x, row = slot / top;
+  int64_t id = ids[slot];
+  if (id >= 0 && id < int64_t(world) * experts) {
+    int dest = int(id) / experts, index = rank * slots + slot;
+    if (!threadIdx.x)
+      tags[dest][index] = int(id) % experts;
+    if (!mode) {
+      BF *out = reinterpret_cast<BF *>(data[dest]) + index * width;
+      tilescale::copy_block(out, x + row * width, width);
+    } else {
+      uint8_t *out = data[dest] + index * (width + width / 32);
+      for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        int i = row * width + j;
+        if (mode == 2) {
+          out[j] = pre[i];
+          if (j % 32 == 0)
+            out[width + j / 32] = scales[i / 32];
+        } else {
+          float value = __bfloat162float(x[i]);
+          float peak = fmaxf(1.e-30f, fabsf(value));
+          for (int step = 16; step; step >>= 1)
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+          int exp = int(ceilf(log2f(peak * (1.f / 448.f))));
+          if (j % 32 == 0)
+            out[width + j / 32] = uint8_t(exp + 127);
+          out[j] = __hg_cvt_float_to_fp8(value / exp2f(float(exp)),
+                                         __HG_SATFINITE, __HG_E4M3);
+        }
+      }
+    }
+  }
+  time.finish();
+}
+
+// Four lanes share each MX scale. Quantize one stripe once, then fan
+// out the register-resident packets to all of this token's expert slots.
+struct alignas(16) Input8 {
+  BF v[8];
+};
+struct alignas(8) Output8 {
+  uint8_t v[8];
+};
+
+__device__ __forceinline__ Output8 quantize8(Input8 input, int &exp) {
+  float peak = 1.e-30f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    peak = fmaxf(peak, fabsf(__bfloat162float(input.v[i])));
+  peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+  peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+  exp = int(ceilf(log2f(peak * (1.f / 448.f))));
+  float scale = exp2f(float(exp));
+  Output8 packet;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    packet.v[i] = __hg_cvt_float_to_fp8(__bfloat162float(input.v[i]) / scale,
+                                        __HG_SATFINITE, __HG_E4M3);
+  return packet;
+}
+
+__global__ void fanout(const BF *x, const int64_t *ids, uint8_t **data,
+                       int **tags, uint64_t *trace, int stride, int slots,
+                       int top, int width, int experts, int rank, int world) {
+  Interval time(trace, 0, stride);
+  int stripes = width / (blockDim.x * 8);
+  int row = blockIdx.x / stripes, stripe = blockIdx.x % stripes;
+  int j = (stripe * blockDim.x + threadIdx.x) * 8;
+  Input8 input = *reinterpret_cast<const Input8 *>(x + row * width + j);
+  int exp;
+  Output8 packet = quantize8(input, exp);
+  // Coalesce the 32 or 64 scale bytes into a contiguous peer write.
+  __shared__ uint8_t metadata[64];
+  if (threadIdx.x % 4 == 0)
+    metadata[threadIdx.x / 4] = uint8_t(exp + 127);
+  __syncthreads();
+  int meta = metadata[threadIdx.x % (blockDim.x / 4)];
+  for (int slot = row * top; slot < (row + 1) * top; ++slot) {
+    int64_t id = ids[slot];
+    if (id < 0 || id >= int64_t(world) * experts)
+      continue;
+    int dest = int(id) / experts, index = rank * slots + slot;
+    uint8_t *out = data[dest] + index * (width + width / 32);
+    *reinterpret_cast<Output8 *>(out + j) = packet;
+    if (threadIdx.x < blockDim.x / 4)
+      out[width + stripe * (blockDim.x / 4) + threadIdx.x] = meta;
+    if (j == 0)
+      tags[dest][index] = int(id) % experts;
+  }
+  time.finish();
+}
+
+extern "C" int dispatch_rows(hggcStream_t s, BF *x, int64_t *ids,
+                             uint8_t **data, int **tags, uint8_t *pre,
+                             uint8_t *scales, uint64_t *trace, int stride,
+                             int slots, int top, int width, int experts,
+                             int rank, int world, int mode) {
+  // Use only complete, aligned stripes. The trace reserves stride entries
+  // per stage. Fall back to per-choice CTAs for small batches or few choices.
+  int threads = width % 2048 == 0 ? 256 : 128;
+  int blocks = (slots / top) * (width / (threads * 8));
+  if (mode == 1 && top >= 4 && width % 1024 == 0 && blocks <= stride &&
+      slots / top >= 64 && reinterpret_cast<uintptr_t>(x) % 16 == 0) {
+    fanout<<<blocks, threads, 0, s>>>(x, ids, data, tags, trace, stride, slots,
+                                      top, width, experts, rank, world);
+    return hggcGetLastError();
+  }
+  send_rows<<<slots, 128, 0, s>>>(x, ids, data, tags, pre, scales, trace,
+                                  stride, slots, top, width, experts, rank,
+                                  world, mode);
+  return hggcGetLastError();
+}
+
+// At most ceil(slots / 64) + experts - 1 tiles, even for extreme skew.
+// Keep the grid fixed for replay. -1 indices suppress unused tile returns.
+__global__ void bin_slots(const int *tags, int *keys, int *codes,
+                          uint64_t *trace, int stride, int size, int experts) {
+  Interval time(trace, 1, stride);
+  __shared__ int cursor[1024];
+  for (int i = threadIdx.x; i < experts; i += blockDim.x)
+    cursor[i] = 0;
+  __syncthreads();
+  for (int i = threadIdx.x; i < size; i += blockDim.x)
+    if (tags[i] >= 0)
+      atomicAdd(&cursor[tags[i]], 1);
+  __syncthreads();
+  if (!threadIdx.x) {
+    int tile = 0;
+    for (int e = 0; e < experts; ++e) {
+      int end = tile + (cursor[e] + 63) / 64;
+      cursor[e] = tile * 64;
+      while (tile < end)
+        keys[tile++] = e;
+    }
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < size; i += blockDim.x)
+    if (tags[i] >= 0)
+      codes[atomicAdd(&cursor[tags[i]], 1)] = i;
+  time.finish();
+}
+
+__global__ void reorder(const uint8_t *data, const int *codes, BF *packed,
+                        uint64_t *trace, int stride, int width, int mx) {
+  Interval time(trace, 2, stride);
+  int row = blockIdx.x, src = codes[row];
+  if (src >= 0) {
+    BF *dst = packed + row * width;
+    if (mx) {
+      const uint8_t *p = data + src * (width + width / 32);
+      for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        __hg_fp8_e4m3 v;
+        v.__x = p[j];
+        dst[j] =
+            __float2bfloat16(float(v) * exp2f(float(p[width + j / 32]) - 127));
+      }
+    } else {
+      tilescale::copy_block(
+          dst, reinterpret_cast<const BF *>(data) + src * width, width);
+    }
+  }
+  time.finish();
+}
+
+extern "C" int prepare_tiles(hggcStream_t s, int *tags, int *keys, int *codes,
+                             uint8_t *data, BF *packed, uint64_t *trace,
+                             int stride, int size, int experts, int rows,
+                             int width, int mx) {
+  bin_slots<<<1, 256, 0, s>>>(tags, keys, codes, trace, stride, size, experts);
+  reorder<<<rows, 128, 0, s>>>(data, codes, packed, trace, stride, width, mx);
+  return hggcGetLastError();
+}
+
+__global__ void return_rows(const BF *y, const int *codes, BF **out,
+                            uint64_t *trace, int stride, int slots, int width,
+                            int base) {
+  Interval time(trace, 3, stride);
+  int i = blockIdx.x, code = codes[i];
+  if (code >= 0)
+    tilescale::copy_block(out[base + code / slots] + code % slots * width,
+                          y + i * width, width);
+  time.finish();
+}
+
+extern "C" int scatter_rows(hggcStream_t s, BF *y, int *codes, BF **out,
+                            uint64_t *trace, int stride, int slots, int width,
+                            int rows, int base) {
+  return_rows<<<rows, 128, 0, s>>>(y, codes, out, trace, stride, slots, width,
+                                   base);
+  return hggcGetLastError();
+}
+
+// TP ranks share the same routing, with sharded intermediate dimensions.
+// Accumulate both axes in FP32 before the single output conversion.
+__global__ void reduce_topk(BF **partials, const float *scores, BF *out,
+                            uint64_t *trace, int stride, int top, int width,
+                            int first, int count, int offset) {
+  Interval time(trace, 4, stride);
+  int row = offset + blockIdx.x;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    float sum = 0.f;
+    for (int k = row * top; k < (row + 1) * top; ++k) {
+      float total = 0.f;
+      for (int p = first; p < first + count; ++p)
+        total += __bfloat162float(partials[p][k * width + j]);
+      sum += scores[k] * total;
+    }
+    out[blockIdx.x * width + j] = __float2bfloat16(sum);
+  }
+  time.finish();
+}
+
+extern "C" int reduce_routes(hggcStream_t s, BF **partials, float *scores,
+                             BF *out, uint64_t *trace, int stride, int top,
+                             int width, int first, int count, int offset,
+                             int rows) {
+  reduce_topk<<<rows, 256, 0, s>>>(partials, scores, out, trace, stride, top,
+                                   width, first, count, offset);
+  return hggcGetLastError();
+}
+
+// Decode already replicates the residual and routing decisions on every TP
+// rank. Only the expert owner evaluates a slot. Other ranks read its result
+// directly, so no padded all-gather or remote dispatch is needed.
+struct alignas(16) Vector {
+  BF v[8];
+};
+
+template <bool Gate>
+__global__ void gemv(const BF *x, const int64_t *ids, const BF *w, BF *out,
+                     int begin, int experts, int n, int k) {
+  int slot = blockIdx.y;
+  int64_t id = ids[slot];
+  if (id < begin || id >= begin + experts)
+    return;
+  int e = int(id) - begin;
+  int row = blockIdx.x * 4 + threadIdx.x / 32;
+  const Vector *src =
+      reinterpret_cast<const Vector *>(x + (Gate ? 0 : slot * k));
+  const Vector *a =
+      reinterpret_cast<const Vector *>(w + (e * (Gate ? 2 * n : n) + row) * k);
+  float sum = 0.f, up = 0.f;
+  for (int j = threadIdx.x % 32; j < k / 8; j += 32) {
+    Vector input = src[j], weight = a[j], other;
+    if (Gate)
+      other = a[n * k / 8 + j];
+#pragma unroll
+    for (int lane = 0; lane < 8; ++lane) {
+      float v = __bfloat162float(input.v[lane]);
+      sum += v * __bfloat162float(weight.v[lane]);
+      if (Gate)
+        up += v * __bfloat162float(other.v[lane]);
+    }
+  }
+  for (int step = 16; step; step >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, step);
+    if (Gate)
+      up += __shfl_xor_sync(0xffffffffu, up, step);
+  }
+  if (threadIdx.x % 32 == 0) {
+    // Match the BF16 projection boundary of the bmm reference.
+    if (Gate) {
+      sum = __bfloat162float(__float2bfloat16(sum));
+      up = __bfloat162float(__float2bfloat16(up));
+    }
+    float value = Gate ? (sum / (1.f + expf(-sum))) * up : sum;
+    out[slot * n + row] = __float2bfloat16(value);
+  }
+}
+
+extern "C" int decode_local(hggcStream_t s, BF *x, int64_t *ids, BF *w1, BF *w2,
+                            BF *z, BF *out, int start, int experts, int hidden,
+                            int width, int top) {
+  gemv<true><<<dim3(width / 4, top), 128, 0, s>>>(x, ids, w1, z, start, experts,
+                                                  width, hidden);
+  gemv<false><<<dim3(hidden / 4, top), 128, 0, s>>>(z, ids, w2, out, start,
+                                                    experts, hidden, width);
+  return hggcGetLastError();
+}
+
+__global__ void decode_sum(BF **partial, const int64_t *ids,
+                           const float *scores, BF *out, int top, int hidden,
+                           int experts, int world) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j < hidden) {
+    float sum = 0;
+    for (int slot = 0; slot < top; ++slot) {
+      int64_t id = ids[slot];
+      if (id >= 0 && id < int64_t(world) * experts)
+        sum += scores[slot] *
+               __bfloat162float(partial[id / experts][slot * hidden + j]);
+    }
+    out[j] = __float2bfloat16(sum);
+  }
+}
+
+extern "C" int decode_combine(hggcStream_t s, BF **partial, int64_t *ids,
+                              float *scores, BF *out, int top, int hidden,
+                              int experts, int world) {
+  decode_sum<<<(hidden + 127) / 128, 128, 0, s>>>(partial, ids, scores, out,
+                                                  top, hidden, experts, world);
+  return hggcGetLastError();
+}
+
+// Process-group transport. Each wire row contains a contiguous payload
+// followed by one exponent byte per block. No peer pointers are required.
+template <bool MX>
+__global__ void encode_rows(const BF *x, const int *order, uint8_t *wire,
+                            int width) {
+  int row = blockIdx.x;
+  const BF *src = x + order[row] * width;
+  if (!MX) {
+    tilescale::copy_block(reinterpret_cast<BF *>(wire) + row * width, src,
+                          width);
+    return;
+  }
+  uint8_t *out = wire + row * (width + width / 32);
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    float value = __bfloat162float(src[j]);
+    float peak = fmaxf(1.e-30f, fabsf(value));
+    for (int step = 16; step; step >>= 1)
+      peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+    int exp = int(ceilf(log2f(peak * (1.f / 448.f))));
+    if (j % 32 == 0)
+      out[width + j / 32] = uint8_t(exp + 127);
+    out[j] = __hg_cvt_float_to_fp8(value / exp2f(float(exp)), __HG_SATFINITE,
+                                   __HG_E4M3);
+  }
+}
+
+__global__ void encode_vectors(const BF *x, const int *order, uint8_t *wire,
+                               int width) {
+  int row = blockIdx.x;
+  const BF *src = x + order[row] * width;
+  uint8_t *out = wire + row * (width + width / 32);
+  for (int j = threadIdx.x * 8; j < width; j += blockDim.x * 8) {
+    int exp;
+    Output8 packet = quantize8(*reinterpret_cast<const Input8 *>(src + j), exp);
+    *reinterpret_cast<Output8 *>(out + j) = packet;
+    if (j % 32 == 0)
+      out[width + j / 32] = uint8_t(exp + 127);
+  }
+}
+
+__global__ void copy_vectors(const Input8 *src, const int *order, Input8 *out,
+                             int count) {
+  tilescale::copy_block(out + blockIdx.x * count,
+                        src + order[blockIdx.x] * count, count);
+}
+
+extern "C" int encode_routes(hggcStream_t s, BF *x, int *order, uint8_t *wire,
+                             int rows, int width, int mx) {
+  if (!mx && width % 8 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0)
+    copy_vectors<<<rows, 256, 0, s>>>(reinterpret_cast<const Input8 *>(x),
+                                      order, reinterpret_cast<Input8 *>(wire),
+                                      width / 8);
+  else if (mx && width % 256 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0)
+    encode_vectors<<<rows, 256, 0, s>>>(x, order, wire, width);
+  else if (mx)
+    encode_rows<true><<<rows, 256, 0, s>>>(x, order, wire, width);
+  else
+    encode_rows<false><<<rows, 256, 0, s>>>(x, order, wire, width);
+  return hggcGetLastError();
+}
+
+template <bool MX>
+__global__ void weighted_rows(const uint8_t *wire, const int *order,
+                              const float *scores, BF *out, int top,
+                              int width) {
+  int row = blockIdx.x;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    float sum = 0.f;
+    for (int k = row * top; k < (row + 1) * top; ++k) {
+      int src = order[k];
+      float value;
+      if (MX) {
+        const uint8_t *p = wire + src * (width + width / 32);
+        __hg_fp8_e4m3 v;
+        v.__x = p[j];
+        value = float(v) * exp2f(float(p[width + j / 32]) - 127);
+      } else {
+        value = __bfloat162float(
+            reinterpret_cast<const BF *>(wire)[src * width + j]);
+      }
+      sum += scores[k] * value;
+    }
+    out[row * width + j] = __float2bfloat16(sum);
+  }
+}
+
+// Decode a packet once, optionally accumulating the weighted return in FP32.
+template <bool Combine>
+__global__ void decode_vectors(const uint8_t *wire, const int *order,
+                               const float *scores, BF *out, int top,
+                               int width) {
+  int row = blockIdx.x;
+  int n = Combine ? top : 1;
+  for (int j = threadIdx.x * 8; j < width; j += blockDim.x * 8) {
+    float sum[8] = {};
+    for (int k = row * n; k < (row + 1) * n; ++k) {
+      const uint8_t *p = wire + order[k] * (width + width / 32);
+      Output8 packet = *reinterpret_cast<const Output8 *>(p + j);
+      float scale = exp2f(float(p[width + j / 32]) - 127);
+      float score = Combine ? scores[k] : 1.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        __hg_fp8_e4m3 v;
+        v.__x = packet.v[i];
+        sum[i] += (float(v) * scale) * score;
+      }
+    }
+    Input8 result;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      result.v[i] = __float2bfloat16(sum[i]);
+    *reinterpret_cast<Input8 *>(out + row * width + j) = result;
+  }
+}
+
+extern "C" int decode_routes(hggcStream_t s, uint8_t *wire, int *order,
+                             float *scores, BF *out, int rows, int top,
+                             int width, int mx) {
+  if (mx && width % 256 == 0) {
+    if (scores)
+      decode_vectors<true>
+          <<<rows, 256, 0, s>>>(wire, order, scores, out, top, width);
+    else
+      decode_vectors<false>
+          <<<rows, 256, 0, s>>>(wire, order, scores, out, top, width);
+  } else if (!scores && !mx && width % 8 == 0)
+    copy_vectors<<<rows, 256, 0, s>>>(reinterpret_cast<const Input8 *>(wire),
+                                      order, reinterpret_cast<Input8 *>(out),
+                                      width / 8);
+  else if (!scores)
+    reorder<<<rows, 256, 0, s>>>(wire, order, out, nullptr, 0, width, mx);
+  else if (mx)
+    weighted_rows<true>
+        <<<rows, 256, 0, s>>>(wire, order, scores, out, top, width);
+  else
+    weighted_rows<false>
+        <<<rows, 256, 0, s>>>(wire, order, scores, out, top, width);
+  return hggcGetLastError();
+}
