@@ -1,0 +1,91 @@
+name: TileLang PPU Regression
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      board_matrix:
+        description: "PPU board matrix (JSON array)"
+        required: false
+        default: '["ZW-M890P", "OAM-810E"]'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  compiler-lint:
+    name: TileLang Compiler Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - name: Resolve pinned compiler revision
+        id: compiler
+        run: |
+          revision=$(python -c 'from tools.ppu_wheels import COMPILER_REV; print(COMPILER_REV)')
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: t-head/tilelang-for-sail
+          ref: ${{ steps.compiler.outputs.revision }}
+          path: tilelang-compiler
+          persist-credentials: false
+      - name: Check Python syntax and audit compiler APIs
+        working-directory: tilelang-compiler
+        run: |
+          python -m compileall -q -f tilelang
+          python maint/scripts/audit_cpp_api_style.py --github-warnings --limit 20
+      - name: Lint the pinned TileLang sources
+        working-directory: tilelang-compiler
+        run: pipx run pre-commit run --all-files --show-diff-on-failure
+
+  ppu-regression:
+    name: TileLang PPU Regression (${{ matrix.board }})
+    needs: compiler-lint
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(inputs.board_matrix || '["ZW-M890P", "OAM-810E"]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run upstream PPU regression
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.13.0-ubuntu24.04-hggcrt3-py312-20261005
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: "board-type=${{ matrix.board }}"
+          namespace: ppu-sched
+          extra_env: BOARD_TYPE=${{ matrix.board }}
+          timeout_minutes: 300
+          command: |
+            bash /workspace/source/tools/run_upstream_ppu_tests.sh "$BOARD_TYPE" \
+              "/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/tilelang-ppu-regression/$BOARD_TYPE"
+      - name: PPU regression summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          BOARD_TYPE: ${{ matrix.board }}
+        run: |
+          result="/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/tilelang-ppu-regression/$BOARD_TYPE"
+          if [[ -s "$result/summary.md" ]]; then
+            cat "$result/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No JUnit summary was produced. See the upstream PPU regression log." >> "$GITHUB_STEP_SUMMARY"
+          fi

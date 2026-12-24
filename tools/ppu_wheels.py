@@ -60,15 +60,20 @@ def check_installed_compiler() -> None:
         raise ValueError("Installed tilelang may own tilescale files. Use a clean environment or uninstall tilelang first.")
 
 
+def checkout_compiler(source: Path) -> None:
+    source.mkdir(parents=True, exist_ok=False)
+    subprocess.run(["git", "init"], cwd=source, check=True)
+    subprocess.run(["git", "fetch", "--depth", "1", COMPILER_URL, COMPILER_REV], cwd=source, check=True)
+    subprocess.run(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=source, check=True)
+    subprocess.run(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=source, check=True)
+
+
 def build_compiler(wheel_dir: Path, source: Path | None) -> None:
     with TemporaryDirectory(prefix="tilescale-compiler-") as tmp:
         work = Path(tmp)
         if source is None:
             source = work / "tilelang-for-sail"
-            subprocess.run(["git", "init", str(source)], check=True)
-            subprocess.run(["git", "fetch", "--depth", "1", COMPILER_URL, COMPILER_REV], cwd=source, check=True)
-            subprocess.run(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=source, check=True)
-            subprocess.run(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=source, check=True)
+            checkout_compiler(source)
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
         if revision != COMPILER_REV:
             raise ValueError(f"Expected TileLang checkout {COMPILER_REV}, found {revision}")
@@ -116,6 +121,8 @@ def install(compiler: Path, tilescale: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
+    checkout = subcommands.add_parser("checkout-compiler", help="Fetch the pinned TileLang PPU source and its submodules")
+    checkout.add_argument("destination", type=Path)
     build = subcommands.add_parser("build-compiler", help="Build TileLang PPU without the bundled TileScale package")
     build.add_argument("--wheel-dir", type=Path, default=Path("wheelhouse"))
     build.add_argument("--source", type=Path, help="Use an existing clean, pinned TileLang checkout with submodules")
@@ -124,7 +131,9 @@ def main() -> None:
     install_cmd.add_argument("--tilescale", type=Path, required=True)
     args = parser.parse_args()
     try:
-        if args.command == "build-compiler":
+        if args.command == "checkout-compiler":
+            checkout_compiler(args.destination)
+        elif args.command == "build-compiler":
             build_compiler(args.wheel_dir, args.source)
         else:
             install(args.compiler, args.tilescale)

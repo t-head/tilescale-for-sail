@@ -29,4 +29,6 @@ python -m pytest -q testing/python/ppu/tilescale testing/python/ppu/language
 - [Distributed fusion examples and TP8 benchmarks](examples/ppu/fusion/distributed/README.md)
 - [MegaMoE, including the EP32 example](examples/ppu/fusion/megamoe/README.md)
 
+The [CI workflow](.github/workflows/ci.yml) runs focused tests against the installed wheels. [TileLang PPU Regression](.github/workflows/tilelang-ppu-regression.yml) also runs the pinned upstream TileLang suite with this repository's TileScale tests and examples. It uses the original per-board skip lists and JUnit summary. The manual workflow accepts a JSON array of board types.
+
 See [LICENSE](LICENSE) and [third-party notices](THIRDPARTYNOTICES.txt) for attribution.
