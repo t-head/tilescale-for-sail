@@ -44,8 +44,14 @@ class MegaMoEConfig:
         if self.num_experts % self.ep_size or self.top_k > self.num_experts:
             raise ValueError("Physical experts must divide evenly across ranks and cover top_k")
         if self.activation == "situ":
-            if self.mode != "routed" or dims[:5] != (16, 2560, 2560, 640, 10) or self.capacity > 512 or self.activation_clamp is not None:
-                raise ValueError("SiTU 4/25 requires EP16 H=I=2560 E640 Top10, no clamp and capacity <= 512")
+            if (
+                self.mode != "routed"
+                or self.ep_size not in (16, 32)
+                or dims[1:5] != (2560, 2560, 640, 10)
+                or self.capacity > 512
+                or self.activation_clamp is not None
+            ):
+                raise ValueError("SiTU 4/25 requires EP16/32 H=I=2560 E640 Top10, no clamp and capacity <= 512")
             return
         if self.activation != "swiglu":
             raise ValueError("Unknown MegaMoE activation")
@@ -91,6 +97,9 @@ class MegaMoEConfig:
 
     @property
     def local_experts(self):
+        # Packed EP32 slots include four optional replicas per rank.
+        if self.activation == "situ" and self.ep_size == 32:
+            return 24
         return self.num_experts // self.ep_size
 
     @property
@@ -100,8 +109,8 @@ class MegaMoEConfig:
     @property
     def max_rows(self):
         if self.activation == "situ":
-            # The fixed EP16 queue is shared by all token counts up to 512.
-            return 85760
+            # The fixed queue is shared by all token counts up to 512.
+            return 2584 * 64 if self.ep_size == 32 else 85760
         if self.ep_size == 64 and self.ep64_activation_bits == 4:
             return ep64_mxfp4_max_rows(self.capacity)
         tokens = self.ep_size * self.capacity
@@ -113,9 +122,9 @@ class MegaMoEConfig:
         return self.ep_size, self.capacity, self.hidden, self.intermediate, self.local_experts, self.top_k
 
     @classmethod
-    def qwen45(cls, capacity=512):
-        """EP16 MXFP4, logical IDs, SiTU 4/25 and optional independent shared FP8 MLP."""
-        return cls(16, 2560, 2560, 640, 10, capacity, activation_clamp=None, activation="situ")
+    def qwen45(cls, capacity=512, *, ep_size=16):
+        """EP16/32 MXFP4, logical IDs, SiTU 4/25 and optional independent shared FP8 MLP."""
+        return cls(ep_size, 2560, 2560, 640, 10, capacity, activation_clamp=None, activation="situ")
 
     @classmethod
     def atrex(cls, ep_size):
@@ -226,8 +235,8 @@ def select_schedule(config, profile="auto"):
     """Select once before capture. Routing values never participate in dispatch."""
     if config.activation == "situ":
         if profile not in ("auto", "qwen45"):
-            raise ValueError("SiTU requires the EP16 Qwen4.5 pipeline")
-        return Schedule("qwen45", 117, 3, 64)
+            raise ValueError("SiTU requires the EP16/32 Qwen4.5 pipeline")
+        return Schedule("qwen45", 153 if config.ep_size == 32 else 117, 3, 64)
     if config.ep_size == 64:
         if profile not in ("auto", "ep64"):
             raise ValueError("EP64 requires the MNNVL-64 backend")

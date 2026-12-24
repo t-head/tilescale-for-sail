@@ -11,9 +11,11 @@ from tilelang.transform import PassConfigKey
 from ... import language as T
 
 
-def _compile_projection(rows, width, hidden, bm, bn, bk, *, scatter, store_bytes=4):
+def _compile_projection(rows, width, hidden, bm, bn, bk, *, scatter, store_bytes=4, peer_stripe=0):
     if store_bytes not in (4, 8, 16):
         raise ValueError("store_bytes must be 4, 8 or 16")
+    if peer_stripe < 0:
+        raise ValueError("peer_stripe must be nonnegative")
     threads = 256 if bm == 256 else 128
     world = 8
     m_tiles, n_tiles = rows // bm, width // bn
@@ -79,7 +81,9 @@ def _compile_projection(rows, width, hidden, bm, bn, bk, *, scatter, store_bytes
             bx = ix if columns_first else iy % n_tiles
             offset = iy % world if columns_first else ix
             by = iy // world if columns_first else iy // n_tiles
-            owner = (rank + offset) % world
+            # Rotate peer order across column groups without changing output ownership.
+            rotation = bx // peer_stripe if peer_stripe else 0
+            owner = (rank + offset + rotation) % world
             tile = by * n_tiles + bx
             a = T.alloc_shared((bm, bk), T.bfloat16)
             b = T.alloc_shared((bk, bn), T.bfloat16)
@@ -128,9 +132,12 @@ def _compile_publish():
     return tilelang.compile(publish, target="ppu", execution_backend="tvm_ffi")
 
 
-def _compile_reduction(rows, width, bm, bn, *, wait, add_residual=False):
-    world, threads = 8, 256
-    vector = 16 if rows <= 128 else 8
+def _compile_reduction(rows, width, bm, bn, *, wait, add_residual=False, threads=256, vector=None):
+    world = 8
+    if vector is None:
+        vector = 16 if rows <= 128 else 8
+    if threads not in (128, 256, 512, 1024) or vector not in (8, 16) or bn % vector or threads * vector % bn or bm * bn % (threads * vector):
+        raise ValueError("Reduction vectors must cover whole rows and partition the tile exactly")
     tiles = rows // bm * (width // bn)
     stripe = threads * vector // bn
     stripes = bm // stripe

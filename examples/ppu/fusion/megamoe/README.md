@@ -8,6 +8,7 @@ H 和 I 分别为路由专家的隐藏维度和中间维度，E 为全组专家�
 |---|---:|---:|---:|---|---|
 | ATREX Decode 整层 | 8、16 | 4096 / 1024 | 512 / 10 | 固定 4 | `MegaMoEConfig.atrex(ep_size)` |
 | Qwen4.5 W4A4 Decode | 16 | 2560 / 2560 | 640 / 10 | 1–512 | `MegaMoEConfig.qwen45(capacity)` |
+| Qwen4.5 W4A4 Decode（实验） | 32 | 2560 / 2560 | 640 逻辑、768 物理 / 10 | 1–512 | `MegaMoEConfig.qwen45(capacity, ep_size=32)` |
 | RSInfer W4A4 Decode | 8 | 5120 / 2304 | 416 / 6 | 1–4096，4、64、256 有专用调度 | `MegaMoEConfig.rsinfer(capacity)` |
 | RSInfer W4A4 Prefill | 8 | 5120 / 2304 | 416 / 6 | 向上选 140、280、1120、4096、8192、32768 | `MegaMoEConfig.rsinfer_prefill(max_tokens)`，建计划时指定 `profile="prefill"` |
 | RSInfer E448 W4A8 Decode | 64 | 5120 / 2304 | 448 / 6 | 16–512，`philox=True` 时 16–1280 | `MegaMoEConfig.rsinfer_ep64(capacity)` |
@@ -29,8 +30,11 @@ finally:
 ```
 
 - 每层加载时打包一次。原始 FC1 和 FC2 各为 E2M1 字节 `[E_local,N,K/2]` 与 uint8 UE8M0 缩放 `[E_local,N,K/32]`。FC1 的 N=2I、K=H，先放全部 gate 行再放 up 行。FC2 的 N=H、K=I。已有对应内核的打包权重可直接传入。
-- 输入和输出为连续 BF16 `[T,H]`，路由 ID 和分数分别为连续 int64 和 FP32 `[T,TopK]`。每行有效 ID 互异，-1 表示屏蔽。可选 `taken` 为累加用的 int32 `[E_local]`。所有 rank 按相同顺序调用，空 rank 也要参加。捕图前预热，销毁图后再释放计划。
+- 输入和输出为连续 BF16 `[T,H]`，路由 ID 和分数分别为连续 int64（EP32 用 int32）和 FP32 `[T,TopK]`。每行有效 ID 互异，-1 表示屏蔽。可选 `taken` 为累加用的 int32 `[E_local]`。所有 rank 按相同顺序调用，空 rank 也要参加。捕图前预热，销毁图后再释放计划。
 - [Qwen4.5 EP16](../../../../tilescale/ppu/ep16/qwen45/) 要求同一 Fabric 域、SiTU 4/25、每卡初始连续持有 40 个专家。打包时在 EP 组内重排，输入保持逻辑 ID，槽 i 对应专家 `16*i + ep_rank`。可同时传入 `shared_input`、`shared_output` 和 `shared_weights=(shared_fc1, shared_fc2)` 并行执行独立 FP8 共享专家。共享输入输出为 BF16 `[T,5120]`，中间维度 1280，权重使用 E4M3FN 和 128×128 分块 FP32 缩放。
+- [Qwen4.5 EP32](../../../../tilescale/ppu/megamoe/ep32.py) 要求 32 卡同一 Fabric 域。每卡从连续的 20 个专家开始，打包后有 24 个物理槽位，`taken` 按物理槽位累加。支持与 EP16 相同的独立 FP8 共享专家。路由分数按 BF16 舍入。使用 `run.py --case qwen45-ep32 --tokens 160 --shared --iters 10` 在 32 个进程中验证，可加 `--ragged` 覆盖空卡。
+- EP32 默认交错放置。也可给 `pack_experts` 传入逐层的 `placement`，每个 rank 提供相同的 768 项整数序列。第 `32*i+r` 项是 rank r 的第 i 个槽位对应的逻辑 ID。每个逻辑 ID 至少出现一次，重复表示副本，-1 表示空槽。按源 rank 轮转选择副本，查找表随 FC1 打包，分发时直接映射逻辑 ID。所有层可复用同一计划。
+- EP32 前向可传连续 bool `padding[T]`，True 屏蔽该行路由。传入 `quantized=(q, scales)` 可在加权合并时额外写出连续 E4M3FN `[T,2560]` 及 FP32 `[20,T]`，每 128 列一个缩放值。共享分支独立输出。
 - 其余路由专家使用物理 ID。[EP8 Prefill](../../../../tilescale/ppu/megamoe/prefill/) 要求同机 8 张 39 SM PPU、兼容的 SAIL 与 DeepGEMM，支持借用对称工作区。[EP64](../../../../tilescale/ppu/ep64/) 要求同一 Fabric 域，每卡 7 个物理专家。各卡行数不同时传入相同的 `max_tokens_global`。
 
 ## 含 router 的整层接口

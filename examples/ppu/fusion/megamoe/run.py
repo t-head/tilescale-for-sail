@@ -13,6 +13,7 @@ def parse_args():
         required=True,
         choices=[
             "qwen45",
+            "qwen45-ep32",
             "ep8-decode",
             "ep8-prefill",
             "ep64-w4a8",
@@ -34,7 +35,7 @@ def parse_args():
         parser.error("Use nonnegative rows/iterations and a capacity covering every rank")
     if args.philox and args.case != "ep64-w4a8":
         parser.error("--philox requires EP64 W4A8")
-    if args.shared and args.case != "qwen45":
+    if args.shared and args.case not in ("qwen45", "qwen45-ep32"):
         parser.error("--shared is specific to Qwen4.5")
     if (args.case == "custom") != (args.shape is not None):
         parser.error("Use --shape EP H I E TOPK with --case custom only")
@@ -44,8 +45,8 @@ def parse_args():
 def settings(args, rows):
     cap = args.capacity if args.capacity is not None else max(1, rows)
     profile = args.profile
-    if args.case == "qwen45":
-        cfg = MegaMoEConfig.qwen45(cap)
+    if args.case in ("qwen45", "qwen45-ep32"):
+        cfg = MegaMoEConfig.qwen45(cap, ep_size=32 if args.case == "qwen45-ep32" else 16)
     elif args.case == "ep8-prefill":
         cfg = MegaMoEConfig.rsinfer_prefill(cap)
         if profile == "auto":
@@ -64,8 +65,8 @@ def checkpoint(cfg, device):
     import torch
 
     def raw(n, k):
-        w = torch.randint(0, 256, (cfg.local_experts, n, k // 2), dtype=torch.uint8, device=device)
-        scales = torch.full((cfg.local_experts, n, k // 32), 119, dtype=torch.uint8, device=device)
+        w = torch.randint(0, 256, (cfg.num_experts // cfg.ep_size, n, k // 2), dtype=torch.uint8, device=device)
+        scales = torch.full((cfg.num_experts // cfg.ep_size, n, k // 32), 119, dtype=torch.uint8, device=device)
         return w, scales
 
     return raw(2 * cfg.intermediate, cfg.hidden), raw(cfg.hidden, cfg.intermediate)
@@ -93,6 +94,8 @@ def run(cfg, plan, group, bound, packed, shared, args):
     taken = torch.zeros(cfg.local_experts, device=x.device, dtype=torch.int32)
     order = torch.randperm(cfg.num_experts, device=x.device)
     ids = order[torch.arange(t * cfg.top_k, device=x.device).view(t, cfg.top_k) % cfg.num_experts]
+    if cfg.ep_size == 32:
+        ids = ids.int()
     scores = torch.full(ids.shape, 1.0 / cfg.top_k, device=x.device)
     opts = {}
     if shared is not None:
@@ -115,10 +118,12 @@ def run(cfg, plan, group, bound, packed, shared, args):
     def check_result(masked):
         counts = torch.zeros(cfg.num_experts, dtype=torch.int32, device=x.device)
         if not masked:
-            counts.scatter_add_(0, ids.flatten(), torch.ones(ids.numel(), device=x.device, dtype=torch.int32))
+            counts.scatter_add_(0, ids.flatten().long(), torch.ones(ids.numel(), device=x.device, dtype=torch.int32))
         dist.all_reduce(counts, group=group)
         if cfg.activation == "situ":
             expected = counts[rank :: cfg.ep_size]
+            if cfg.ep_size == 32:
+                expected = torch.nn.functional.pad(expected, (0, cfg.local_experts - expected.numel()))
         else:
             expected = counts.view(cfg.ep_size, -1)[rank]
         ok = (taken == expected).all() & torch.isfinite(out).all()

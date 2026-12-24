@@ -1,0 +1,105 @@
+// Append to tilescale/ppu/kernels/native/stream.hg at 5d919ae.
+// Mode 0 = AG, 1 = AR, 2 = RS, 3 = sharded AR. n is the number of BF16 pairs per shard.
+// One stream and one launch geometry per mailbox. All eight ranks must
+// submit in the same order. Retire the plan before 2^32 invocations.
+template<int Mode, int T>
+__global__ void packet(const unsigned* a, unsigned* b, Peers<uint64_t> f,
+                       int r, int n, unsigned long long* cursor) {
+    __shared__ unsigned long long ticket;
+    __shared__ unsigned v[T];
+    int t = threadIdx.x;
+    if (t == 0) ticket = atomicAdd(cursor, 1ULL);
+    __syncthreads();
+    constexpr int L = T / 8;
+    int block = ticket % gridDim.x;
+    unsigned gen = ticket / gridDim.x + 1;
+    int peer = t / L, i = block * L + t % L;
+    int off = (gen & 1) * n * 8 + i;
+    unsigned src = a[i + (Mode >= 2 ? peer * n : 0)];
+    unsigned val = src;
+    if (peer != r) {
+        // Data and epoch share one system atomic, with alternating slots.
+        Flag(f.p[peer][off + r * n]).store((uint64_t(gen) << 32) | src,
+                                            hggc::memory_order_relaxed);
+        uint64_t bits;
+        do {
+            bits = Flag(f.p[r][off + peer * n]).load(hggc::memory_order_relaxed);
+        } while (unsigned(bits >> 32) != gen);
+        val = unsigned(bits);
+    }
+    if (Mode == 0) {
+        b[peer * n + i] = val;
+        return;
+    }
+    v[t] = val;
+    __syncthreads();
+    if (Mode == 3) {
+        // Each rank sums one eighth of the vector. Replicate the sum across
+        // destination lanes so each lane can publish to one peer directly.
+        float x = 0, y = 0;
+        #pragma unroll
+        for (int p = 0; p < 8; p++) {
+            unsigned bits = v[p * L + t % L];
+            BF* h = (BF*)&bits;
+            x += __bfloat162float(h[0]);
+            y += __bfloat162float(h[1]);
+        }
+        unsigned result;
+        BF* dst = (BF*)&result;
+        dst[0] = __float2bfloat16(x);
+        dst[1] = __float2bfloat16(y);
+        if (peer != r) {
+            // The second exchange has independent generation slots.
+            off += 16 * n;
+            Flag(f.p[peer][off + r * n]).store((uint64_t(gen) << 32) | result, hggc::memory_order_relaxed);
+            uint64_t bits;
+            do {
+                bits = Flag(f.p[r][off + peer * n]).load(hggc::memory_order_relaxed);
+            } while (unsigned(bits >> 32) != gen);
+            result = unsigned(bits);
+        }
+        b[peer * n + i] = result;
+        return;
+    }
+    if (t < L) {
+        float x = 0, y = 0;
+        #pragma unroll
+        for (int p = 0; p < 8; p++) {
+            unsigned bits = v[p * L + t];
+            BF* h = (BF*)&bits;
+            x += __bfloat162float(h[0]);
+            y += __bfloat162float(h[1]);
+        }
+        BF* dst = (BF*)(b + i);
+        dst[0] = __float2bfloat16(x);
+        dst[1] = __float2bfloat16(y);
+    }
+}
+
+extern "C" int pkt(hggcStream_t s, unsigned* a, unsigned* b, Peers<uint64_t>* f,
+                   int r, int n, int mode, int t, unsigned long long* c) {
+    if (mode < 0 || mode > 3 || (t != 128 && t != 256 && t != 512) ||
+        n <= 0 || n % (t / 8) || n >= (1 << (mode == 3 ? 26 : 27))) return -1;
+    #define PK(M,T) if(mode==M && t==T)packet<M,T><<<n/(T/8),T,0,s>>>(a,b,*f,r,n,c);
+    PK(0,128) PK(0,256) PK(0,512) PK(1,128) PK(1,256) PK(1,512) PK(2,128) PK(2,256) PK(2,512)
+    PK(3,128) PK(3,256) PK(3,512)
+    #undef PK
+    return hggcGetLastError();
+}
+
+// One release per destination after every projection CTA has completed.
+// A rank can be one generation ahead. Seeing a later publication also
+// covers earlier writes, and the two projection slots protect active reads.
+__global__ void gate(Peers<uint64_t> f, int r, const uint64_t* epoch) {
+    int p = threadIdx.x;
+    uint64_t g = epoch[1];
+    if (p < 8) {
+        Flag(f.p[p][r]).store(g, hggc::memory_order_release);
+        while (Flag(f.p[r][p]).load(hggc::memory_order_acquire) < g) {}
+    }
+}
+
+extern "C" int publish8(hggcStream_t s, Peers<uint64_t>* f, int r, uint64_t* epoch) {
+    gate<<<1,32,0,s>>>(*f,r,epoch);
+    return hggcGetLastError();
+}

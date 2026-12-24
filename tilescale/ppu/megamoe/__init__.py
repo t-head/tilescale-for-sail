@@ -35,6 +35,10 @@ def create_megamoe(config, *, group=None, device=None, profile="auto", weights=N
 
         return PrefillExperts(config, schedule, group, device, workspace)
     if schedule.backend == "qwen45":
+        if config.ep_size == 32:
+            from .ep32 import EP32Experts
+
+            return EP32Experts(config, group, device)
         from ..ep16.qwen45 import Qwen45Experts
 
         return Qwen45Experts(config, group, device)

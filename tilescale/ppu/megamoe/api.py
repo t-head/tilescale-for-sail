@@ -12,15 +12,23 @@ def mega_moe(out, l1, l2, plan, *, x, topk_idx, topk_weights, taken=None, **opti
     return plan(x, topk_idx, topk_weights, l1, l2, taken, out, **options)
 
 
-def pack_experts(config, l1, l2, *, group=None):
+def pack_experts(config, l1, l2, *, group=None, placement=None):
     """Convert two raw MXFP4 checkpoint pairs into this plan's native layout.
 
     Input per projection is (uint8/int8 packed E2M1 [E,N,K/2], uint8 UE8M0
     [E,N,K/32]). FC1 stores all gate rows followed by all up rows. Call once
     per layer outside graph capture. Only Qwen4.5 performs a collective:
-    original owners are linear, then slot i on rank r owns expert 16*i+r.
+    original owners are linear, then slot i on rank r owns expert EP*i+r.
+    EP32 accepts a per-layer slot-major placement (768 logical IDs, -1
+    for unused slots). Its packed FC1 tuple also carries the rank-local LUT.
     Never pass already packed tensors through this function.
     """
+    if config.activation == "situ" and config.ep_size == 32:
+        from .ep32 import pack
+
+        return pack(l1, l2, group=group, placement=placement)
+    if placement is not None:
+        raise ValueError("Only EP32 SiTU accepts a placement")
     if config.mode != "routed":
         raise ValueError("ATREX full layers use their own weight preparation")
     import torch
