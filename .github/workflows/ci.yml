@@ -61,9 +61,9 @@ jobs:
               --compiler "$scratch"/wheels/tilelang-*.whl \
               --tilescale "$scratch"/wheels/tilescale_for_sail-*.whl
 
-            # Exercise the installed wheels from outside the checkout.
+            # Run from outside the checkout, but keep test modules importable by spawned workers.
             cd "$scratch"
             "$python" -c 'import tilelang, tilescale, torch; print(tilelang.__file__, tilescale.__file__); assert torch.cuda.is_available(), "No visible PPU"'
-            "$python" -m pytest -q --import-mode=importlib \
+            "$python" -m pytest -q --import-mode=prepend \
               /workspace/source/testing/python/ppu/tilescale \
               /workspace/source/testing/python/ppu/language
