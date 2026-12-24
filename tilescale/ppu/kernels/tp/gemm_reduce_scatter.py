@@ -136,7 +136,13 @@ def _compile_reduction(rows, width, bm, bn, *, wait, add_residual=False, threads
     world = 8
     if vector is None:
         vector = 16 if rows <= 128 else 8
-    if threads not in (128, 256, 512, 1024) or vector not in (8, 16) or bn % vector or threads * vector % bn or bm * bn % (threads * vector):
+    if (
+        threads not in (128, 256, 512, 1024)
+        or vector not in (8, 16)
+        or bn % vector
+        or threads * vector % bn
+        or bm * bn % (threads * vector)
+    ):
         raise ValueError("Reduction vectors must cover whole rows and partition the tile exactly")
     tiles = rows // bm * (width // bn)
     stripe = threads * vector // bn

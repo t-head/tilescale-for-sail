@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tilescale-for-sail"
+version = "0.1.0"
+description = "Distributed operators for TileLang on SAIL PPU"
+readme = "README.md"
+requires-python = ">=3.10"
+license-files = ["LICENSE", "LICENSES/*.txt", "THIRDPARTYNOTICES.txt"]
+dependencies = [
+    "tilelang==0.1.15+ppu.1.0.0.git5d919aeb",
+    "torch>=2.13.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=9,<10"]
+
+[tool.setuptools.packages.find]
+include = ["tilescale", "tilescale.*"]
+
+[tool.setuptools.package-data]
+tilescale = ["**/*.h", "**/*.hg", "**/*.cpp", "**/*.cu", "**/*.cuh"]
+
+[tool.codespell]
+ignore-words = "docs/spelling_wordlist.txt"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "UP", "FA", "B", "SIM"]
+ignore = ["E402", "F405", "F403", "E741", "E501", "SIM108", "SIM118", "SIM115", "B019", "B905", "E902"]
+
+[tool.ruff.lint.per-file-ignores]
+"testing/**.py" = ["UP", "FA"]
+"examples/**.py" = ["UP", "FA"]
+
+[tool.pytest.ini_options]
+markers = ["cpu", "gpu", "multi_gpu", "cuda", "llvm", "metal", "rocm", "slow", "perf"]

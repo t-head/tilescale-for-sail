@@ -159,9 +159,7 @@ def run(op, m, mode):
         dist.barrier()
 
         def packet():
-            if lib.pkt(
-                stream.cuda_stream, a.data_ptr(), b.data_ptr(), addr, rank, size, code, threads, cursor.data_ptr()
-            ):
+            if lib.pkt(stream.cuda_stream, a.data_ptr(), b.data_ptr(), addr, rank, size, code, threads, cursor.data_ptr()):
                 raise RuntimeError("packet")
 
         paths = {"P": base}

@@ -6,6 +6,10 @@ from RSInfer PPU revision 5fb6905a937208b5b4ea9b1db6ba6732ebe481b1 under
 Apache License 2.0 (LICENSES/RSInfer.txt). Changes include E448 placement,
 scheduling, pipelined FC1/FC2 and integration with the TileScale factory.
 
+The Qwen4.5 EP16 and EP32 sources marked Apache-2.0 retain their
+`Copyright contributors to the vLLM project` notices. The Apache License 2.0
+text is included in LICENSES/RSInfer.txt.
+
 BitBLAS uses third-party material as listed below. The attached notices are
 provided for informational purposes only.
 

@@ -1,16 +1,12 @@
 # TileScale on SAIL PPU
 
-Build the [PPU wheel](../../README.md#installation) with PyTorch for SAIL and the SDK active. One distribution installs both `tilelang` and `tilescale`. Use a clean environment to avoid mixing files from a standalone TileScale installation.
+Follow the [wheel installation instructions](../../README.md#install) with PyTorch for SAIL and the SDK active. Install the compiler-only TileLang PPU wheel alongside the standalone TileScale wheel.
 
 ```sh
-source /usr/local/PPU_SDK/envsetup.sh
-python -m pip install -v .
-python -m pytest -q testing/python/ppu/tilescale \
-  testing/python/ppu/language/test_ppu_system_atomic.py \
-  testing/python/ppu/language/test_ppu_language_dialect.py
+python -m pytest -q testing/python/ppu/tilescale testing/python/ppu/language
 ```
 
-Run the commands below from the checkout root with the corresponding PPUs visible. Use the same SDK throughout compilation and execution. The [MegaMoE guide](../../examples/ppu/fusion/megamoe/README.md) covers EP8, EP16 and EP64 separately.
+Run the commands below from the checkout root with the corresponding PPUs visible. Use the same SDK throughout compilation and execution. The [MegaMoE guide](../../examples/ppu/fusion/megamoe/README.md) covers EP8, EP16, EP32 and EP64 separately.
 
 ## Distributed fusion APIs and regression cases
 
