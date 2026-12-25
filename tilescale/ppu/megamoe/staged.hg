@@ -1,0 +1,99 @@
+// Shape-parametric projections with process-group or same-host DMA transport.
+#include "shape.h"
+#include "abi.h"
+#include "histogram.h"
+
+#include "projection.h"
+#include "activation.h"
+
+#if TS_PEER_DMA
+using PeerAtomic = hggc::atomic_ref<uint64_t, hggc::thread_scope_system>;
+__device__ __forceinline__ uint64_t *peer_address(const Args &a, int rank) {
+    return reinterpret_cast<uint64_t *>(a.peers[rank]);
+}
+#include "peer_return.h"
+#else
+__device__ __host__ __forceinline__ int peer_packet_offset(int capacity) {
+    return 2 * RETURN_JOBS * sizeof(uint64_t) + R * capacity * H * sizeof(float);
+}
+#endif
+#include "layout.h"
+
+#if TS_TILE_ROWS
+#include "projection_pipeline.h"
+#include "decode_projection.h"
+
+#if TS_PEER_DMA
+#include "dma.h"
+#endif
+template <bool Down, int Rows>
+static void launch_projection(Args a, hggcStream_t stream) {
+    constexpr int K = Down ? I : H, N = Down ? H : 2 * I;
+    static_assert(N % DECODE_COLS == 0 && STRIDE % 4 == 0);
+    static_assert(K >= 2 * DECODE_K && K % DECODE_K == 0);
+    static_assert(Rows == DECODE_ROWS || Rows == 2 * DECODE_ROWS);
+#if TS_PEER_DMA
+    project_to_peers<Down, Rows><<<TS_GRID, THREADS, 0, stream>>>(a);
+#else
+    if constexpr (Rows == 2 * DECODE_ROWS)
+        project_decode_pairs<Down, false, true><<<TS_GRID, THREADS, 0, stream>>>(a);
+    else
+        project_decode<Down><<<TS_GRID, THREADS, 0, stream>>>(a);
+#endif
+}
+#endif
+
+__global__ void prepare_staged(Args a) {
+    const int token = blockIdx.x, lane = threadIdx.x % 32;
+    auto *dst = a.send + token * STRIDE;
+    if (token < a.tokens) {
+        for (int g = threadIdx.x / 32; g < H / 32; g += WARPS) {
+            float v = __bfloat162float(a.x[token * H + g * 32 + lane]);
+            BF scaled = __hmul(__float2bfloat16(__uint_as_float(warp_max(v))), __float2bfloat16(1.0f/6.0f));
+            unsigned ex = (__bfloat16_as_ushort(scaled) + 127u) >> 7;
+            quant_group(v, ex, reinterpret_cast<uint8_t*>(dst) + g * 16);
+            if (!lane) reinterpret_cast<uint8_t*>(dst + PACKED)[g] = ex;
+        }
+    }
+    if (threadIdx.x < TOP) {
+        int slot = token * TOP + threadIdx.x;
+        dst[META + threadIdx.x] = token < a.tokens ? int(a.ids[slot]) : -1;
+        dst[META + TOP + threadIdx.x] = token < a.tokens ? __float_as_uint(a.weights[slot]) : 0;
+    }
+}
+
+extern "C" int ep8_prepare(const Args *host, hggcStream_t stream) {
+    prepare_staged<<<host->capacity, THREADS, 0, stream>>>(*host);
+    return hggcGetLastError();
+}
+
+extern "C" int ep8_compute(const Args *host, hggcStream_t stream, int) {
+    Args a = *host;
+    const int blocks = (R * a.capacity * TOP + THREADS - 1) / THREADS;
+#if TS_PEER_DMA
+    // Stream joins precede publication. Each CTA waits only for its input.
+    const int per_source = (a.capacity * TOP + THREADS - 1) / THREADS;
+    route_packets<false><<<dim3(per_source, R - 1), THREADS, 0, stream>>>(a);
+#else
+    hggcError_t status = hggcMemsetAsync(a.counts, 0, E * sizeof(int), stream);
+    if (status != hggcSuccess) return status;
+    histogram<<<blocks, THREADS, 0, stream>>>(a);
+#endif
+    layout<<<1, 256, 0, stream>>>(a);
+    scatter_indices<<<blocks, THREADS, 0, stream>>>(a);
+#if TS_TILE_ROWS
+    launch_projection<false, TS_TILE_ROWS>(a, stream);
+    launch_projection<true, TS_TILE_ROWS>(a, stream);
+#else
+    project<false><<<1024, THREADS, 0, stream>>>(a);
+    activate<<<1024, THREADS, 0, stream>>>(a);
+    project<true><<<1024, THREADS, 0, stream>>>(a);
+#endif
+#if TS_PEER_DMA
+    constexpr int Width = H % 1024 == 0 ? 1024 : 256;
+    reduce_slots<Width><<<a.capacity * (H / Width), THREADS, 0, stream>>>(a);
+#else
+    combine<<<R * a.capacity, 256, 0, stream>>>(a);
+#endif
+    return hggcGetLastError();
+}

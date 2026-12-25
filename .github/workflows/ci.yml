@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Quick Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pipx run pre-commit run --all-files --show-diff-on-failure
+      - run: python -m unittest discover -s testing -p test_ppu_wheels.py
+
+  ppu-tests:
+    name: PPU Test (${{ matrix.board }})
+    needs: lint
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [ZW-M890P, OAM-810E]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build wheels and test on PPU
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.13.0-ubuntu24.04-hggcrt3-py312-20261005
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: "board-type=${{ matrix.board }}"
+          namespace: ppu-sched
+          timeout_minutes: 300
+          cleanup_policy: always
+          command: |
+            cd /workspace/source || exit 1
+            source /usr/local/PPU_SDK/envsetup.sh || exit 1
+            set -e
+            export PIP_TIMEOUT=120 PIP_PROGRESS_BAR=off
+            scratch=$(mktemp -d)
+            python -m venv --system-site-packages "$scratch/venv"
+            python="$scratch/venv/bin/python"
+            "$python" -m pip install build 'pytest>=9,<10'
+            "$python" tools/ppu_wheels.py build-compiler --wheel-dir "$scratch/wheels"
+            "$python" -m build --wheel --outdir "$scratch/wheels"
+            "$python" tools/ppu_wheels.py install \
+              --compiler "$scratch"/wheels/tilelang-*.whl \
+              --tilescale "$scratch"/wheels/tilescale_for_sail-*.whl
+
+            # Run from outside the checkout, but keep test modules importable by spawned workers.
+            cd "$scratch"
+            "$python" -c 'import tilelang, tilescale, torch; print(tilelang.__file__, tilescale.__file__); assert torch.cuda.is_available(), "No visible PPU"'
+            "$python" -m pytest -q --import-mode=prepend \
+              /workspace/source/testing/python/ppu/tilescale \
+              /workspace/source/testing/python/ppu/language

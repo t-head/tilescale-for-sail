@@ -1,0 +1,442 @@
+#include <hggc/atomic>
+#include <hggc_bf16.h>
+#include <hggc_fp8.h>
+#include <hggc_runtime.h>
+#include <stdint.h>
+
+using BF = __ppu_bfloat16;
+using Flag = hggc::atomic_ref<uint64_t, hggc::thread_scope_system>;
+
+// One CTA and one epoch per stream rendezvous. Publish before waiting, even
+// when a later consumer grid could occupy every CU.
+__global__ void rendezvous(uint64_t **flags, int rank, int world) {
+  if (threadIdx.x == 0) {
+    Flag local(flags[rank][0]);
+    uint64_t epoch = local.load(hggc::memory_order_relaxed) + 1;
+    local.store(epoch, hggc::memory_order_release);
+    unsigned pending = 0xffffffffu >> (32 - world);
+    while (pending) {
+      for (int offset = 0; offset < world; ++offset) {
+        int peer = (rank + offset) % world;
+        if ((pending & (1u << peer)) &&
+            Flag(flags[peer][0]).load(hggc::memory_order_acquire) >= epoch) {
+          pending ^= 1u << peer;
+        }
+      }
+    }
+  }
+}
+
+extern "C" int sync_peers(hggcStream_t s, uint64_t **flags, int rank,
+                          int world) {
+  rendezvous<<<1, 32, 0, s>>>(flags, rank, world);
+  return hggcGetLastError();
+}
+
+// A one-shot reader visits the entire output. In two-shot mode each rank
+// owns one stripe and deposits its reduced stripe at every destination.
+__global__ void sum_peers(BF **src, BF **dst, int rank, int world, int n,
+                          int two_shot) {
+  int stripe = two_shot ? blockIdx.x * world + rank : blockIdx.x;
+  int i = stripe * blockDim.x + threadIdx.x;
+  if (i < n) {
+    float sum = 0;
+    for (int p = 0; p < world; ++p)
+      sum += __bfloat162float(src[p][i]);
+    BF y = __float2bfloat16(sum);
+    if (two_shot) {
+      for (int p = 0; p < world; ++p)
+        dst[p][i] = y;
+    } else {
+      dst[rank][i] = y;
+    }
+  }
+}
+
+extern "C" int peer_sum(hggcStream_t s, BF **src, BF **dst, int rank, int world,
+                        int n, int two_shot) {
+  int blocks = (n + 255) / 256;
+  if (two_shot)
+    blocks = (blocks + world - 1) / world;
+  sum_peers<<<blocks, 256, 0, s>>>(src, dst, rank, world, n, two_shot);
+  return hggcGetLastError();
+}
+
+__device__ float warp_sum(float value) {
+  for (int i = 16; i; i /= 2)
+    value += __shfl_xor_sync(0xffffffffu, value, i);
+  return value;
+}
+
+// Each warp owns one query and retains the online softmax state in registers.
+// A ring step resumes from the previous unnormalized numerator and mass.
+__global__ void attend(const BF *q, const BF *k, const BF *v, float *partial,
+                       int queries, int keys, int d, int diagonal, int first,
+                       int rows) {
+  int row = blockIdx.x * 4 + threadIdx.x / 32;
+  if (row >= rows)
+    return;
+  int lane = threadIdx.x % 32;
+  int head = row / queries;
+  float *out = partial + row * (d + 2);
+  float peak = first ? -INFINITY : out[d];
+  float mass = first ? 0.f : out[d + 1];
+  float num[4] = {}, query[4] = {};
+  for (int j = lane; j < d; j += 32) {
+    query[j / 32] = __bfloat162float(q[row * d + j]);
+    if (!first)
+      num[j / 32] = out[j];
+  }
+  int limit = diagonal ? row % queries + 1 : keys;
+  for (int i = 0; i < limit; ++i) {
+    int base = (head * keys + i) * d;
+    float dot = 0;
+    for (int j = lane; j < d; j += 32)
+      dot += query[j / 32] * __bfloat162float(k[base + j]);
+    float score = warp_sum(dot) * rsqrtf(float(d));
+    float next = fmaxf(score, peak);
+    float a = expf(peak - next), b = expf(score - next);
+    mass = mass * a + b;
+    for (int j = lane; j < d; j += 32)
+      num[j / 32] = num[j / 32] * a + b * __bfloat162float(v[base + j]);
+    peak = next;
+  }
+  for (int j = lane; j < d; j += 32)
+    out[j] = num[j / 32];
+  if (!lane) {
+    out[d] = peak;
+    out[d + 1] = mass;
+  }
+}
+
+extern "C" int attention_step(hggcStream_t s, BF *q, BF *k, BF *v,
+                              float *partial, int heads, int queries, int keys,
+                              int d, int diagonal, int first) {
+  int rows = heads * queries;
+  attend<<<(rows + 3) / 4, 128, 0, s>>>(q, k, v, partial, queries, keys, d,
+                                        diagonal, first, rows);
+  return hggcGetLastError();
+}
+
+__global__ void finalize(float *parts, BF *out, int rows, int d, int shards) {
+  int row = blockIdx.x, j = threadIdx.x;
+  if (j >= d)
+    return;
+  float peak = -INFINITY, mass = 0.f, num = 0.f;
+  for (int p = 0; p < shards; ++p) {
+    const float *x = parts + (p * rows + row) * (d + 2);
+    if (x[d + 1] == 0.f)
+      continue;
+    float next = fmaxf(peak, x[d]);
+    float a = expf(peak - next), b = expf(x[d] - next);
+    num = num * a + x[j] * b;
+    mass = mass * a + x[d + 1] * b;
+    peak = next;
+  }
+  out[row * d + j] = __float2bfloat16(mass ? num / mass : 0.f);
+}
+
+extern "C" int attention_merge(hggcStream_t s, float *parts, BF *out, int rows,
+                               int d, int shards) {
+  finalize<<<rows, 128, 0, s>>>(parts, out, rows, d, shards);
+  return hggcGetLastError();
+}
+
+// A warp carries one value column through a local sequence. Only the final
+// FP32 state crosses the next rank boundary.
+__global__ void delta(BF *q, BF *k, BF *v, float *g, float *beta, float *state,
+                      BF *out, int length, int d, int width) {
+  int head = blockIdx.y, col = blockIdx.x * 4 + threadIdx.x / 32;
+  if (col >= width)
+    return;
+  int lane = threadIdx.x % 32;
+  float acc[4] = {};
+  float *base = state + head * d * width + col;
+  for (int j = lane; j < d; j += 32)
+    acc[j / 32] = base[j * width];
+  for (int i = head * length; i < (head + 1) * length; ++i) {
+    float decay = expf(g[i]);
+    float pred = 0, y = 0;
+    for (int j = lane; j < d; j += 32) {
+      acc[j / 32] *= decay;
+      pred += acc[j / 32] * __bfloat162float(k[i * d + j]);
+    }
+    float diff =
+        (__bfloat162float(v[i * width + col]) - warp_sum(pred)) * beta[i];
+    for (int j = lane; j < d; j += 32) {
+      acc[j / 32] += diff * __bfloat162float(k[i * d + j]);
+      y += acc[j / 32] * __bfloat162float(q[i * d + j]);
+    }
+    y = warp_sum(y);
+    if (!lane)
+      out[i * width + col] = __float2bfloat16(y);
+  }
+  for (int j = lane; j < d; j += 32)
+    base[j * width] = acc[j / 32];
+}
+
+extern "C" int gated_delta_step(hggcStream_t s, BF *q, BF *k, BF *v, float *g,
+                                float *beta, float *state, BF *out, int heads,
+                                int length, int d, int width) {
+  delta<<<dim3((width + 3) / 4, heads), 128, 0, s>>>(q, k, v, g, beta, state,
+                                                     out, length, d, width);
+  return hggcGetLastError();
+}
+
+// Remote FC2 writes have unique (row, choice) owners, including duplicates.
+// Reduce after the publication rendezvous without materializing FP32 routes.
+__global__ void weighted_sum(const BF *partials, const float *scores, BF *out,
+                             int top, int width) {
+  int row = blockIdx.x;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    float sum = 0;
+    for (int slot = row * top; slot < (row + 1) * top; ++slot)
+      sum += __bfloat162float(partials[slot * width + j]) * scores[slot];
+    out[row * width + j] = __float2bfloat16(sum);
+  }
+}
+
+extern "C" int combine(hggcStream_t s, BF *partials, float *scores, BF *out,
+                       int rows, int top, int width) {
+  weighted_sum<<<rows, 256, 0, s>>>(partials, scores, out, top, width);
+  return hggcGetLastError();
+}
+
+// One warp computes a scale, rounds and packs its complete communication unit.
+// The receiving GEMM consumes E4M3 directly and scales each K partition.
+__global__ void quantize(const BF *x, uint8_t *bytes, void *meta, int groups,
+                         int span, int mx) {
+  int id = blockIdx.x * 4 + threadIdx.x / 32;
+  if (id >= groups)
+    return;
+  int lane = threadIdx.x % 32;
+  float peak = 1.e-30f;
+  int offset = id * span;
+  for (int j = lane; j < span; j += 32)
+    peak = fmaxf(peak, fabsf(__bfloat162float(x[offset + j])));
+  for (int i = 16; i; i /= 2)
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, i));
+  // Match torch's scalar division (a rounded reciprocal followed by a
+  // multiply). A direct divide changes E4M3 ties at the half-ULP boundary.
+  float scale = peak * (1.f / 448.f);
+  if (mx) {
+    int exponent = int(ceilf(log2f(scale)));
+    if (!lane)
+      static_cast<uint8_t *>(meta)[id] = uint8_t(exponent + 127);
+    scale = exp2f(float(exponent));
+  } else if (!lane) {
+    static_cast<float *>(meta)[id] = scale;
+  }
+  for (int j = lane; j < span; j += 32)
+    bytes[offset + j] = __hg_cvt_float_to_fp8(
+        __bfloat162float(x[offset + j]) / scale, __HG_SATFINITE, __HG_E4M3);
+}
+
+extern "C" int pack_e4m3(hggcStream_t s, BF *x, uint8_t *bytes, void *meta,
+                         int rows, int k, int mx) {
+  int span = mx ? 32 : k;
+  int groups = rows * (k / span);
+  quantize<<<(groups + 3) / 4, 128, 0, s>>>(x, bytes, meta, groups, span, mx);
+  return hggcGetLastError();
+}
+
+// One writer per (destination, source) mailbox. The next barrier cannot
+// complete before all participants have retired this phase's remote reads.
+__global__ void exchange8(uint64_t **flags, int rank) {
+  int p = threadIdx.x;
+  if (p < 8) {
+    uint64_t epoch =
+        Flag(flags[rank][rank]).load(hggc::memory_order_relaxed) + 1;
+    __syncwarp(0xff);
+    Flag(flags[p][rank]).store(epoch, hggc::memory_order_release);
+    while (Flag(flags[rank][p]).load(hggc::memory_order_acquire) < epoch) {
+    }
+  }
+}
+
+struct alignas(16) Packet {
+  BF x[8];
+};
+
+template <bool ByRow>
+__global__ void broadcast_stripe(const Packet *partial, Packet **out, int rank,
+                                 int stripe, int packets, uint64_t **flags) {
+  // Every CTA can publish the same completion epoch after GEMM. No CTA
+  // waits for a particular peer block to be scheduled. The trailing exchange
+  // advances the epoch only after all local broadcasts have retired.
+  int p = threadIdx.x;
+  if (p < 8) {
+    auto epoch = Flag(flags[rank][rank]).load(hggc::memory_order_relaxed) + 1;
+    Flag(flags[p][8 + rank]).store(epoch, hggc::memory_order_release);
+    while (Flag(flags[rank][8 + p]).load(hggc::memory_order_acquire) < epoch) {
+    }
+  }
+  __syncthreads();
+  int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= packets)
+    return;
+  float acc[8] = {};
+#pragma unroll
+  for (int p = 0; p < 8; ++p) {
+    Packet values = partial[p * packets + index];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      acc[j] += __bfloat162float(values.x[j]);
+  }
+  Packet result;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    result.x[j] = __float2bfloat16(acc[j]);
+  int dest = ByRow ? rank * packets + index
+                   : (index / stripe * 8 + rank) * stripe + index % stripe;
+#pragma unroll
+  for (int p = 0; p < 8; ++p)
+    out[(rank + p) & 7][dest] = result;
+}
+
+extern "C" int finish_ar8(hggcStream_t s, uint64_t **flags, Packet *partial,
+                          Packet **out, int rank, int rows, int width,
+                          int by_row) {
+  int threads = by_row && rows == 128 ? 64 : 128;
+  int stripe = width / 64;
+  int packets = rows * stripe;
+  int grid = (packets + threads - 1) / threads;
+  if (by_row)
+    broadcast_stripe<true>
+        <<<grid, threads, 0, s>>>(partial, out, rank, stripe, packets, flags);
+  else
+    broadcast_stripe<false>
+        <<<grid, threads, 0, s>>>(partial, out, rank, stripe, packets, flags);
+  exchange8<<<1, 32, 0, s>>>(flags, rank);
+  return hggcGetLastError();
+}
+
+// Kernel parameters hold a snapshot of the host-side peer table.
+template <typename T> struct Peers {
+  T *p[8];
+};
+struct alignas(8) Four {
+  BF x[4];
+};
+
+__global__ void retire_pull(Peers<uint64_t> flags, int rank) {
+  int p = threadIdx.x;
+  if (p < 8) {
+    // The readiness bank is stable until the next local projection.
+    auto epoch = Flag(flags.p[rank][8 + rank]).load(hggc::memory_order_relaxed);
+    Flag(flags.p[p][rank]).store(epoch, hggc::memory_order_release);
+    while (Flag(flags.p[rank][p]).load(hggc::memory_order_acquire) < epoch) {
+    }
+  }
+}
+
+template <int Stripe>
+__global__ void pull_stripe(Peers<Four> partial, Peers<Four> out, int rank,
+                            Peers<uint64_t> flags) {
+  // Any CTA can notify the peers after the local GEMM has completed.
+  // Wait for all inputs before reading, including on Graph replay.
+  int p = threadIdx.x;
+  if (p < 8) {
+    auto epoch = Flag(flags.p[rank][rank]).load(hggc::memory_order_relaxed) + 1;
+    Flag(flags.p[p][8 + rank]).store(epoch, hggc::memory_order_release);
+    while (Flag(flags.p[rank][8 + p]).load(hggc::memory_order_acquire) <
+           epoch) {
+    }
+  }
+  __syncthreads();
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+  int dest = (i / Stripe * 8 + rank) * Stripe + i % Stripe;
+  // Each packet has one owner. Issue all peer reads before the FP32 sum.
+  Four data[8];
+#pragma unroll
+  for (int j = 0; j < 8; j++)
+    data[j] = partial.p[j][dest];
+  float acc[4] = {};
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+#pragma unroll
+    for (int lane = 0; lane < 4; lane++)
+      acc[lane] += __bfloat162float(data[j].x[lane]);
+  }
+  Four result;
+#pragma unroll
+  for (int lane = 0; lane < 4; lane++)
+    result.x[lane] = __float2bfloat16(acc[lane]);
+
+#pragma unroll
+  for (int j = 0; j < 8; j++)
+    out.p[j][dest] = result;
+}
+
+extern "C" int pull_ar8(hggcStream_t s, const Peers<uint64_t> *flags,
+                        const Peers<Four> *partial, const Peers<Four> *out,
+                        int rank, int packets, int stripe) {
+  constexpr int threads = 512;
+  if ((stripe != 512 && stripe != 2048) || packets <= 0 || packets % stripe)
+    return -1;
+  int blocks = packets / threads;
+  if (stripe == 512)
+    pull_stripe<512><<<blocks, threads, 0, s>>>(*partial, *out, rank, *flags);
+  else
+    pull_stripe<2048><<<blocks, threads, 0, s>>>(*partial, *out, rank, *flags);
+  retire_pull<<<1, 32, 0, s>>>(*flags, rank);
+  return hggcGetLastError();
+}
+
+extern "C" int sync8(hggcStream_t s, uint64_t **flags, int rank) {
+  exchange8<<<1, 32, 0, s>>>(flags, rank);
+  return hggcGetLastError();
+}
+
+// Codes preserve the source rank and the exact top-k slot, even if multiple
+// choices visit the same expert. Padding never accesses peer memory.
+template <bool Scatter>
+__global__ void transfer(uint4 **peers, uint4 *buffer, const int *indices,
+                         int rows, int top, int slots, int packets) {
+  // Four independent 16-byte transactions per lane. H is a multiple of 64
+  // BF16 elements, so a group never crosses a row. Grid striding lets a
+  // small transfer grid share the device with the other batch's GEMM.
+  int groups = rows * packets / 4;
+  for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < groups;
+       p += blockDim.x * gridDim.x) {
+    int row = p / (packets / 4);
+    int col = p % (packets / 4);
+    int code = indices[row];
+    int peer = code < 0 ? 0 : code / slots;
+    int slot = code - peer * slots;
+    uint4 values[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      int j = col + i * (packets / 4);
+      if constexpr (Scatter)
+        values[i] = buffer[row * packets + j];
+      else
+        values[i] =
+            code >= 0 ? peers[peer][(slot / top) * packets + j] : uint4{};
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      int j = col + i * (packets / 4);
+      if constexpr (Scatter) {
+        if (code >= 0)
+          peers[peer][slot * packets + j] = values[i];
+      } else
+        buffer[row * packets + j] = values[i];
+    }
+  }
+}
+extern "C" int route8(hggcStream_t s, uint4 **peers, uint4 *buffer,
+                      int *indices, int rows, int top, int capacity, int width,
+                      int max_blocks, int scatter) {
+  int grid = (rows * (width / 32) + 127) / 128;
+  if (max_blocks && max_blocks < grid)
+    grid = max_blocks;
+  if (scatter)
+    transfer<true><<<grid, 128, 0, s>>>(peers, buffer, indices, rows, top,
+                                        capacity * top, width / 8);
+  else
+    transfer<false><<<grid, 128, 0, s>>>(peers, buffer, indices, rows, top,
+                                         capacity * top, width / 8);
+  return hggcGetLastError();
+}
