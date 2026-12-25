@@ -50,6 +50,19 @@ finally:
 
 权重打包时按投影检查 UE8M0 字节跨度。跨度不超过 15 时用四位偏移无损编码，并校验还原值。FC1 超出范围时只压缩 FC2，FC2 超出范围时两者均保留原尺度。图捕获前用实际打包结果预热每种布局。不要跨配置复用打包权重或在同一个通信组中混用不同的调度。
 
+## 如何选择调度
+
+优先使用 `profile="auto"`，在构图前按全组上界选定计划。输入分布、硬件和共享分支会影响实际耗时。不同精度的计划需要分别检查数值结果。
+
+| 场景 | 自动路径或推荐入口 | 对照方式 |
+|---|---|---|
+| EP8 E416 Decode | 4 行用 tiny，16 和 32 行用 M32，64 行用 affinity，256 行用 swap128 | 同一容量对比 `--profile m16` 和 `--profile m32`。256 行还可试 `pair8`。仅同机且符合约束时才可显式使用 DMA。 |
+| EP8 Prefill | 用 `rsinfer_prefill` 和 `profile="prefill"`，小桶、打包和跨块内核按全组上界选择 | 用 `--case ep8-prefill` 覆盖六个桶，小桶请勿省略 prefill 选择。 |
+| EP16 Qwen4.5 | 根据当前设备任务数缩短 Gather、FC1、FC2 之间的距离 | 用 `--shared` 与 `--ragged` 分别测共享分支和不等长输入。 |
+| EP32 Qwen4.5 | 变长用默认计划，固定 160 行可选 `row12s` | 传入相同的路由与权重分别运行默认配置和 `--row12s`。 |
+| EP64 W4A8 | 默认按负载选取策略，Philox 用 `--philox` | 对照时保持相同的全组上界，不能用单卡实际行数决定跨卡调度。 |
+| EP64 W4A4 | 默认 serial，512 和 1024 行在满足布局时可用寄存器 FC1 | 从 512 行起可以用 `--projection-schedule split`、`overlap` 或 `fold` 对照。 |
+
 ## 运行用例
 
 在安装了对应版本的环境中运行。多机命令每台执行一次，`NODE_RANK` 从 0 开始。各机使用同一组 rendezvous 地址和端口。尚无设备时可在任意用例后加 `--dry-run`，改用普通 Python 查看选桶和调度。
@@ -69,12 +82,17 @@ run_multi() {
 run_multi 2 --case qwen45 --capacity 512 --tokens 0 1 32 160 256 512 --iters 100
 run_multi 2 --case qwen45 --capacity 512 --tokens 1 160 512 --shared --ragged --iters 100
 run_multi 4 --case qwen45-ep32 --tokens 160 --shared --row12s --iters 100
+run_multi 1 --case ep8-decode --tokens 16 32 --routing skew --iters 100 --repeat 5
+run_multi 2 --case qwen45 --capacity 512 --tokens 4 32 160 --routing random --shared --ragged --iters 100
 run_multi 2 --case custom --shape 16 1024 512 64 4 --capacity 64 --tokens 1 16 64 --ragged
 run_multi 8 --case ep64-w4a4 --tokens 16 32 64 128 256 512 1024
+run_multi 8 --case ep64-w4a4 --tokens 512 1024 --projection-schedule overlap --iters 100 --repeat 5
 run_multi 8 --case ep64-w4a8 --tokens 32 64 128 256 512 1024 --philox
 ```
 
 `--shape` 依次为 EP、H、I、专家总数、TopK。默认按每档上界选择计划，`--capacity` 让整轮复用同一计划。每档检查有效路由、全屏蔽、恢复后的专家计数与输出有限性。指定 `--iters` 后额外检查图重放，预热 10 次，再报告最慢 rank 的每次平均耗时（µs）。合成路由由随机排列生成，`--philox` 只选择调度策略。该示例用于接入检查，模型精度和对照性能见各自专项用例。
+
+`--routing uniform` 使用循环分配的专家编号，`random` 从随机分数中选择 Top-K，`skew` 对前 3 × Top-K 个专家增加偏置。三种输入均保证每行有效专家互异。`--repeat` 指定计时窗口数，报告各窗口最慢 rank 均时的中位数。EP64 的 `--dry-run` 还会显示当前上界对应的默认策略，方便在无设备时检查分块与调度边界。
 
 ## 专项对照
 

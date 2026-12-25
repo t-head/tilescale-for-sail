@@ -1,10 +1,12 @@
 """RSInfer EP64 W4A8 and W4A4 Decode. Importing the planner needs no device or SDK."""
 
-from .ep64_policy import Ep64RegimePolicy, ep64_e448_schedule, philox_policy, select_ep64_regime
+from .ep64_policy import Ep64RegimePolicy, W4A4Policy, ep64_e448_schedule, philox_policy, select_ep64_regime, w4a4_policy
 from .placement import balanced_order, ep64_initial_order
 
 __all__ = [
     "Ep64RegimePolicy",
+    "W4A4Policy",
+    "w4a4_policy",
     "balanced_order",
     "create",
     "e448_policy",

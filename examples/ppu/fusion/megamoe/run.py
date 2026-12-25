@@ -2,6 +2,7 @@
 
 import argparse
 import os
+from statistics import median
 
 from tilescale.ppu.megamoe import MegaMoEConfig, create_megamoe, mega_moe, pack_experts, select_schedule
 
@@ -25,6 +26,11 @@ def parse_args():
     parser.add_argument("--capacity", type=int, help="Reuse one plan with this upper bound for the sweep")
     parser.add_argument("--shape", type=int, nargs=5, metavar=("EP", "H", "I", "E", "TOPK"))
     parser.add_argument("--profile", default="auto")
+    parser.add_argument("--routing", choices=("uniform", "random", "skew"), default="uniform", help="Use cyclic, random or hot expert IDs")
+    parser.add_argument(
+        "--projection-schedule", choices=("serial", "split", "overlap", "fold"), default="serial", help="EP64 W4A4, T >= 512"
+    )
+    parser.add_argument("--repeat", type=int, default=1, help="Report the median of repeated graph timing windows")
     parser.add_argument("--philox", action="store_true", help="Select the EP64 W4A8 Philox schedule only")
     parser.add_argument("--ragged", action="store_true", help="Leave rank 0 empty and vary other local counts")
     parser.add_argument("--shared", action="store_true", help="Also run the Qwen4.5 shared FP8 branch")
@@ -36,6 +42,10 @@ def parse_args():
         parser.error("Use nonnegative rows/iterations and a capacity covering every rank")
     if args.philox and args.case != "ep64-w4a8":
         parser.error("--philox requires EP64 W4A8")
+    if args.repeat < 1 or (args.repeat > 1 and not args.iters):
+        parser.error("--repeat needs a positive count and --iters for timing")
+    if args.projection_schedule != "serial" and (args.case != "ep64-w4a4" or min(args.tokens) < 512):
+        parser.error("split, overlap and fold require EP64 W4A4 and at least 512 rows per rank bound")
     if args.shared and args.case not in ("qwen45", "qwen45-ep32"):
         parser.error("--shared is specific to Qwen4.5")
     if args.row12s and (args.case != "qwen45-ep32" or args.ragged or args.capacity not in (None, 160) or set(args.tokens) != {160}):
@@ -86,6 +96,19 @@ def shared_mlp(device):
     return projection(2560, 5120), projection(5120, 1280)
 
 
+def route_ids(cfg, rows, routing, device):
+    """Generate distinct physical or logical expert IDs without a model."""
+    import torch
+
+    if routing == "uniform":
+        order = torch.randperm(cfg.num_experts, device=device)
+        return order[torch.arange(rows * cfg.top_k, device=device).view(rows, cfg.top_k) % cfg.num_experts]
+    scores = torch.rand(rows, cfg.num_experts, device=device)
+    if routing == "skew":
+        scores[:, : 3 * cfg.top_k] += 0.4
+    return scores.topk(cfg.top_k, dim=1).indices
+
+
 def run(cfg, plan, group, bound, packed, shared, args):
     import torch
     import torch.distributed as dist
@@ -95,8 +118,7 @@ def run(cfg, plan, group, bound, packed, shared, args):
     x = torch.randn((t, cfg.hidden), dtype=torch.bfloat16, device="cuda")
     out = torch.empty_like(x)
     taken = torch.zeros(cfg.local_experts, device=x.device, dtype=torch.int32)
-    order = torch.randperm(cfg.num_experts, device=x.device)
-    ids = order[torch.arange(t * cfg.top_k, device=x.device).view(t, cfg.top_k) % cfg.num_experts]
+    ids = route_ids(cfg, t, args.routing, x.device)
     if cfg.ep_size == 32:
         ids = ids.int()
     scores = torch.full(ids.shape, 1.0 / cfg.top_k, device=x.device)
@@ -106,6 +128,8 @@ def run(cfg, plan, group, bound, packed, shared, args):
         opts.update(shared_weights=shared, shared_input=sx, shared_output=torch.empty_like(sx))
     if cfg.ep_size == 64:
         opts["max_tokens_global"] = bound
+        if cfg.ep64_activation_bits == 4:
+            opts["projection_schedule"] = args.projection_schedule
 
     def forward():
         return mega_moe(out, *packed, plan, x=x, topk_idx=ids, topk_weights=scores, taken=taken, **opts)
@@ -171,15 +195,19 @@ def run(cfg, plan, group, bound, packed, shared, args):
         torch.cuda.synchronize()
         dist.barrier(group=group)
         start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-        start.record()
-        for _ in range(args.iters):
-            graph.replay()
-        end.record()
-        end.synchronize()
-        mean_us = torch.tensor(start.elapsed_time(end) * 1000 / args.iters, device=x.device)
-        dist.all_reduce(mean_us, op=dist.ReduceOp.MAX, group=group)
+        samples = []
+        for _ in range(args.repeat):
+            dist.barrier(group=group)
+            start.record()
+            for _ in range(args.iters):
+                graph.replay()
+            end.record()
+            end.synchronize()
+            mean_us = torch.tensor(start.elapsed_time(end) * 1000 / args.iters, device=x.device)
+            dist.all_reduce(mean_us, op=dist.ReduceOp.MAX, group=group)
+            samples.append(mean_us.item())
         if not rank:
-            print(f"bound={bound} max_rank_mean_us={mean_us.item():.2f}", flush=True)
+            print(f"bound={bound} max_rank_mean_us={median(samples):.2f} routing={args.routing} repeat={args.repeat}", flush=True)
         del graph
 
 
@@ -190,6 +218,14 @@ def main():
         schedule = select_schedule(cfg, profile)
         if int(os.getenv("RANK", "0")) == 0:
             print(f"bound={bound} {cfg} {schedule}", flush=True)
+            if cfg.ep_size == 64:
+                from tilescale.ppu.ep64 import philox_policy, select_ep64_regime, w4a4_policy
+
+                if cfg.ep64_activation_bits == 4:
+                    policy = w4a4_policy(bound, projection_schedule=args.projection_schedule)
+                else:
+                    policy = philox_policy(bound) if cfg.ep64_philox else select_ep64_regime(bound, e_local=7)
+                print(f"EP64 default policy: {policy}", flush=True)
     if args.dry_run:
         return
 

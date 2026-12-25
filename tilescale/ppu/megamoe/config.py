@@ -287,7 +287,10 @@ def select_schedule(config, profile="auto"):
                 # At ~12 rows/expert, some experts already spill past 16.
                 # Only adjacent tiles of the same expert share a weight panel.
                 assignments = config.capacity * config.top_k
-                plan = PAIRED if assignments >= 12 * config.local_experts else SINGLE
+                # EP8 E416 can have a hot expert even at T16/T32. M32 shares
+                # its weights across adjacent tiles and retains the M16 tail.
+                short_rsinfer = not dma and config.capacity in (16, 32) and config == MegaMoEConfig.rsinfer(config.capacity)
+                plan = PAIRED if short_rsinfer or assignments >= 12 * config.local_experts else SINGLE
                 return Schedule("dma", 312, tile_rows=plan.tile_rows) if dma else plan
         if profile == "auto":
             return STAGED

@@ -9,6 +9,7 @@ import torch
 from . import ep64_decode as d
 from .ep64_decode import H, I, R, TOPK, ST_EPOCH, ST_SLOT0, ST_SLOT1, ST_TOTAL
 from .ep64_intrinsics import DSV41_EP64_INTRINSICS, jit_target
+from .ep64_policy import w4a4_policy
 from .w4a4_intrinsics import MXFP4_SOURCE, MXFP4_STAGE
 
 
@@ -383,8 +384,6 @@ class TileScaleEp64W4A4MegaMoE:
         large batches. The former serializes the two middle launches.
         "fold" also caps the number of active CTAs in the early FC2 launch.
         """
-        if projection_schedule not in ("serial", "split", "overlap", "fold"):
-            raise ValueError("Expected serial, split, overlap or fold")
         from .weights import view_mxfp4_projection
 
         ws = self.ws
@@ -413,19 +412,16 @@ class TileScaleEp64W4A4MegaMoE:
         check("out", out, (t, H), torch.bfloat16)
         fc1 = view_mxfp4_projection(w13, sf13, 2 * I, H, device)
         fc2 = view_mxfp4_projection(w2, sf2, H, I, device)
-        bm = 32 if bound <= 20 else (64 if bound <= 48 else 128)
-        # Four tiles fit one 78-CTA FC1 wave. With an FP8 expert, use
-        # one Gather and leave the side stream free for the shared work.
-        split_wave = projection_schedule != "serial" and bound >= 512
-        head = 4 if shared_fn is None and bound >= 256 and not split_wave else 0
+        policy = w4a4_policy(bound, shared=shared_fn is not None, projection_schedule=projection_schedule)
+        bm, head = policy.tile_rows, policy.gather_head
+        split_wave = policy.projection_schedule != "serial"
         common = dict(t_max=cap, e_slots=ws.e_slots)
         # Five packet segments improve warp utilization for small tiles.
         # Keep the whole-row path for BM128.
-        split = bound <= 48
         disp = d.compile_ep64_disp_v4(
-            tok_ctas=48 if bound <= 48 else (16 if bound <= 64 else 88),
+            tok_ctas=policy.dispatch_blocks,
             mxfp4=True,
-            split_mxfp4=split,
+            split_mxfp4=bm < 128,
             **common,
         )
         plan = d.compile_ep64_disp_barrier_plan(
@@ -453,20 +449,19 @@ class TileScaleEp64W4A4MegaMoE:
         shape = bm, cap, ws.max_rows, ws.max_tiles
         # In the first BM128 bucket, retain the serial projection loops.
         # Long queues benefit from unrolling only the shorter FC2 ring.
-        rotate = bm == 64 or bound > 64
         if split_wave:
-            up = [compile_projection(False, *shape, unroll_ring=rotate and bound <= 512, wave=w) for w in (1, 2)]
-            early = compile_projection(True, *shape, unroll_ring=rotate, wave=1, fold=projection_schedule == "fold")
-            down = compile_projection(True, *shape, unroll_ring=rotate, wave=2)
+            up = [compile_projection(False, *shape, unroll_ring=policy.unroll_fc1, wave=w) for w in (1, 2)]
+            early = compile_projection(True, *shape, unroll_ring=policy.unroll_fc2, wave=1, fold=policy.projection_schedule == "fold")
+            down = compile_projection(True, *shape, unroll_ring=policy.unroll_fc2, wave=2)
         else:
             # Only the validated large Decode buckets use the register epilogue.
-            if bound in (512, 1024) and ws.max_rows % 128 == 0:
+            if policy.register_fc1 and ws.max_rows % 128 == 0:
                 from .w4a4_reg4 import compile_reg4_fc1
 
                 up = [compile_reg4_fc1(ws.max_rows, ws.max_tiles, p) for p in parts]
             else:
-                up = [compile_projection(False, *shape, p, unroll_ring=rotate and bound <= 512) for p in parts]
-            down = compile_projection(True, *shape, unroll_ring=rotate)
+                up = [compile_projection(False, *shape, p, unroll_ring=policy.unroll_fc1) for p in parts]
+            down = compile_projection(True, *shape, unroll_ring=policy.unroll_fc2)
         barrier = d.compile_ep64_ret_barrier()
         combine = d.compile_ep64_combine(**common)
 
@@ -547,7 +542,7 @@ class TileScaleEp64W4A4MegaMoE:
             up[1](*up_args)
         down_args = (ws.mid_q.view(torch.int8), ws.mid_s, *fc2, ws.mid_q, ws.mid_s, ws.hit_meta, ws.tmap_big2, peers, ws.state_i32, ws.rank)
         if split_wave:
-            if projection_schedule in ("overlap", "fold"):
+            if policy.projection_schedule in ("overlap", "fold"):
                 # The Gather stream is unused in this schedule. Keep the
                 # shared-expert stream independent until the usual join.
                 ws.gather_start.record(main)

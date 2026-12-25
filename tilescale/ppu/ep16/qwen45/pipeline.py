@@ -92,7 +92,13 @@ static __device__ __forceinline__ void wavefront(
     }
     if (!D) ud = 0;
     int width = parts + 20 + (D ? 10 : 0);
-    if (nt < gu + ud) gu = ud = 0;
+    // A short queue can still overlap gather, FC1 and FC2. Keep every
+    // producer ahead of its consumer and every wave length nonnegative.
+    if (nt < gu + ud) {
+        gu = 4;
+        ud = nt >= 16 ? 12 : 6;
+        if (nt < gu + ud) gu = ud = 0;
+    }
     int p1 = parts * gu, p2 = p1 + ud * (parts + 20),
         p3 = p2 + (nt - gu - ud) * width, p4 = p3 + gu * (width - parts);
     int limit = nt * width;

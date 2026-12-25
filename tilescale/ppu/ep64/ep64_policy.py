@@ -1,4 +1,4 @@
-"""Pure-Python range-generalized concurrency policy for EP64 W4A8 Decode MegaMoE (V10).
+"""Pure-Python concurrency policies for EP64 W4A8 and W4A4 Decode MegaMoE.
 
 Kept free of ``tilelang`` imports so CPU unit tests and dispatch inspection can query
 EP64 regime selection without loading TileLang/TVM libraries.
@@ -7,6 +7,42 @@ EP64 regime selection without loading TileLang/TVM libraries.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
+
+
+@dataclass(frozen=True)
+class W4A4Policy:
+    """The launch choices for a common EP64 token bound."""
+
+    tile_rows: int
+    dispatch_blocks: int
+    gather_head: int
+    unroll_fc1: bool
+    unroll_fc2: bool
+    projection_schedule: str
+    register_fc1: bool
+
+
+@lru_cache(maxsize=128, typed=True)
+def w4a4_policy(tokens: int, *, shared: bool = False, projection_schedule: str = "serial") -> W4A4Policy:
+    """Inspect the same W4A4 policy used at launch, without loading a device runtime."""
+    if type(tokens) is not int or not 0 <= tokens <= 1536:
+        raise ValueError("EP64 W4A4 requires a global token bound of 0..1536")
+    if projection_schedule not in ("serial", "split", "overlap", "fold"):
+        raise ValueError("Expected serial, split, overlap or fold")
+    # Only BM128 has enough work to split the middle projection wave.
+    schedule = projection_schedule if tokens >= 512 else "serial"
+    bm = 32 if tokens <= 20 else 64 if tokens <= 48 else 128
+    rotate = bm == 64 or tokens > 64
+    return W4A4Policy(
+        tile_rows=bm,
+        dispatch_blocks=48 if tokens <= 48 else 16 if tokens <= 64 else 88,
+        gather_head=4 if not shared and tokens >= 256 and schedule == "serial" else 0,
+        unroll_fc1=rotate and tokens <= 512,
+        unroll_fc2=rotate,
+        projection_schedule=schedule,
+        register_fc1=schedule == "serial" and tokens in (512, 1024),
+    )
 
 
 @dataclass(frozen=True)
@@ -67,6 +103,7 @@ def _padded_rows(m: int, bm: int) -> int:
     return ((m + bm - 1) // bm) * bm if m > 0 else 0
 
 
+@lru_cache(maxsize=128, typed=True)
 def select_ep64_regime(
     t_tokens: int,
     *,
@@ -342,6 +379,7 @@ def select_ep64_regime(
     )
 
 
+@lru_cache(maxsize=128, typed=True)
 def philox_policy(tokens: int) -> Ep64RegimePolicy:
     """DS1017 Verify, physical Philox routing, 64 ranks x seven experts.
 
@@ -450,6 +488,8 @@ def ep64_e448_schedule(
 
 
 __all__ = [
+    "W4A4Policy",
+    "w4a4_policy",
     "Ep64RegimePolicy",
     "select_ep64_regime",
     "philox_policy",
