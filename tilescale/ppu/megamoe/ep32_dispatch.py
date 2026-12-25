@@ -62,7 +62,7 @@ C_PROJECT_ROW = 10 * CS
 
 
 @lru_cache(maxsize=2)
-def build_dispatch(R=32):
+def build_dispatch(R=32, *, row12s=False):
     """Pack local inputs with one warp per token and publish counts per peer."""
     topk, t_max, min_blocks, seg = 10, 512, 4, 1
     off_recv_cnt, off_src_topk, off_x_s, off_x_q, _, _, slot_stride, _ = window_layout(R)
@@ -113,7 +113,15 @@ static __device__ __forceinline__ float round_e(float x){
     assert R == 32
     peers_per_cta = 1
     shift = 5
-    seg, tok_ctas, nw = 1, 16, 10
+    if row12s:
+        from .ep32_row12s import COMPACT
+
+        source += COMPACT
+    # In the fixed-row path packing is complete before this launch. Senders
+    # take blocks 0..31 and block 32 can start polling immediately.
+    tok_ctas, nw = (1, 12) if row12s else (16, 10)
+    first_sender = 0 if row12s else tok_ctas
+    readers, pairs = (384, 1) if row12s else (192, 2)
     peer_slots = peers_per_cta * e_local
     off_ec = 0
     off_cnt = MAX_E_LOCAL * 2
@@ -128,7 +136,7 @@ static __device__ __forceinline__ float round_e(float x){
     off_tmp = off_peers + R * 2
     sm_u32 = off_tmp + 8
 
-    # The EP32 planner assigns four experts to each of six warps.
+    # Each reader warp scans either two or four experts across 32 sources.
     # Each expert receives at most 32*512 rows, so the packed prefix
     # sum has no carry between its two 16-bit fields.
 
@@ -213,7 +221,7 @@ static __device__ __forceinline__ float round_e(float x){
                         T.access_ptr(state_i32[nxt_base + tx * CS], "w"),
                         0,
                     )
-                if bx >= tok_ctas:
+                if bx >= first_sender and bx < first_sender + R:
                     begin = T.alloc_var("int32", init=tx)
                     while begin < peer_slots:
                         sm_i32[begin] = 0
@@ -229,11 +237,34 @@ static __device__ __forceinline__ float round_e(float x){
                 )
                 did_any = T.alloc_var("int32", init=0)
 
-                if bx >= tok_ctas:
+                if bx >= first_sender and bx < first_sender + R:
                     did_any = 1
-                    first_peer = (bx - tok_ctas) * peers_per_cta
+                    first_peer = (bx - first_sender) * peers_per_cta
                     tot_rt = num_tokens * topk
-                    if num_tokens == 160:
+                    if row12s:
+                        target = (rank + first_peer) & 31
+                        remote = T.call_extern("uint64", "ppu_load_peer_addr", T.access_ptr(peers[0], "r"), target)
+                        T.call_extern(
+                            "void",
+                            "publish_routes",
+                            T.access_ptr(phys_idx_flat[0], "r"),
+                            T.access_ptr(sm_i32[0], "rw"),
+                            rank,
+                            target,
+                            remote + sym_slot_b + T.uint64(4 * off_src_topk),
+                            remote + T.cast(rank * FLAG_STRIDE_U32 * 4, "uint64"),
+                            ep,
+                        )
+                        if tx < 50:
+                            index = bx * 50 + tx
+                            tid = index // 10
+                            j = index % 10
+                            local_weights[tid, j] = T.if_then_else(
+                                phys_idx_flat[index] >= 0,
+                                T.call_extern("float32", "round_e", in_weights[tid, j]),
+                                T.float32(0),
+                            )
+                    elif num_tokens == 160:
                         target_rank = (rank + first_peer) & 31
                         target_base = T.call_extern(
                             "uint64",
@@ -294,33 +325,34 @@ static __device__ __forceinline__ float round_e(float x){
                                     T.cast(((pi // 10) << 4) | (pi % 10), "uint32"),
                                 )
                             pi = pi + threads
-                    T.sync_threads()
+                    if not row12s:
+                        T.sync_threads()
 
-                    count_slot = T.alloc_var("int32", init=tx * 2)
-                    while count_slot < peer_slots:
-                        peer = (rank + first_peer + count_slot // e_local) & (R - 1)
-                        p_base = T.call_extern(
-                            "uint64",
-                            "ppu_load_peer_split",
-                            T.access_ptr(sm[off_peers], "r"),
-                            T.access_ptr(sm[off_peers + R], "r"),
-                            peer,
-                        )
-                        cnt_off = sym_slot_b + T.cast(
-                            off_recv_cnt + rank * 16 + (count_slot % e_local) // 2,
-                            "uint64",
-                        ) * T.uint64(4)
-                        T.call_extern(
-                            "void",
-                            "ppu_stbl_u32",
-                            p_base + cnt_off,
-                            T.cast(
-                                sm_i32[count_slot] + 65536 * sm_i32[count_slot + 1],
-                                "uint32",
-                            ),
-                        )
-                        count_slot = count_slot + threads * 2
-                else:
+                        count_slot = T.alloc_var("int32", init=tx * 2)
+                        while count_slot < peer_slots:
+                            peer = (rank + first_peer + count_slot // e_local) & (R - 1)
+                            p_base = T.call_extern(
+                                "uint64",
+                                "ppu_load_peer_split",
+                                T.access_ptr(sm[off_peers], "r"),
+                                T.access_ptr(sm[off_peers + R], "r"),
+                                peer,
+                            )
+                            cnt_off = sym_slot_b + T.cast(
+                                off_recv_cnt + rank * 16 + (count_slot % e_local) // 2,
+                                "uint64",
+                            ) * T.uint64(4)
+                            T.call_extern(
+                                "void",
+                                "ppu_stbl_u32",
+                                p_base + cnt_off,
+                                T.cast(
+                                    sm_i32[count_slot] + 65536 * sm_i32[count_slot + 1],
+                                    "uint32",
+                                ),
+                            )
+                            count_slot = count_slot + threads * 2
+                elif not row12s:
                     idx = T.alloc_var("int32", init=bx * n_warps + warp)
                     while idx < num_tokens * seg:
                         did_any = 1
@@ -345,7 +377,10 @@ static __device__ __forceinline__ float round_e(float x){
                     T.call_extern("void", "ppu_wait_remote_stores")
                     T.call_extern("void", "ppu_warp_fence_sys_uncache")
                 T.sync_threads()
-                if tx == 0:
+                if row12s:
+                    if tx == 0:
+                        sm_i32[off_tmp] = bx
+                elif tx == 0:
                     sm_i32[off_tmp] = T.call_extern(
                         "int32",
                         "ppu_gpu_add_acqrel_i32",
@@ -354,7 +389,7 @@ static __device__ __forceinline__ float round_e(float x){
                     )
                 T.sync_threads()
                 if sm_i32[off_tmp] == grid_x - 1:
-                    if warp < 1 and lane < 32:
+                    if not row12s and warp < 1 and lane < 32:
                         peer_r = (rank + warp * 32 + lane) & (R - 1)
                         p_base = T.call_extern(
                             "uint64",
@@ -373,7 +408,7 @@ static __device__ __forceinline__ float round_e(float x){
                             ),
                             T.cast(ep, "uint32"),
                         )
-                    if tx < 192:
+                    if not row12s and tx < 192:
                         f_addr = my_peer + T.cast(
                             (SYM_DISP_FLAG_OFF + ((lane + rank) & (R - 1)) * FLAG_STRIDE_U32) * 4,
                             "uint64",
@@ -388,27 +423,26 @@ static __device__ __forceinline__ float round_e(float x){
                             != 0
                         ):
                             pass
-                    # Observe the source epoch before reading counts.
-                    if tx < 192:
+                    if tx < readers:
                         sender = (lane + rank) & (R - 1)
-                        addr_cnt = my_peer + sym_slot_b + T.cast(off_recv_cnt + sender * 16 + warp * 2, "uint64") * T.uint64(4)
-                        rows_here = T.alloc_local((4,), "int32")
-                        packed = T.alloc_local((2,), "int32")
-                        for ii in T.unroll(2):
-                            packed[ii] = T.cast(
-                                T.call_extern(
-                                    "uint32",
-                                    "ppu_ldbl_u32",
-                                    addr_cnt + T.uint64(4) * T.cast(ii, "uint64"),
-                                ),
-                                "int32",
-                            )
-                        for ii in T.unroll(2):
+                        rows_here = T.alloc_local((2 * pairs,), "int32")
+                        packed = T.alloc_local((pairs,), "int32")
+                        if row12s:
+                            header = my_peer + T.cast(sender * FLAG_STRIDE_U32 * 4, "uint64")
+                            packed[0] = T.call_extern("int32", "read_pair", header, ep, warp)
+                        else:
+                            addr_cnt = my_peer + sym_slot_b + T.cast(off_recv_cnt + sender * 16 + warp * 2, "uint64") * T.uint64(4)
+                            for ii in T.unroll(2):
+                                packed[ii] = T.cast(
+                                    T.call_extern("uint32", "ppu_ldbl_u32", addr_cnt + T.uint64(4) * T.cast(ii, "uint64")),
+                                    "int32",
+                                )
+                        for ii in T.unroll(pairs):
                             packed_cnt = T.call_extern("int32", "ppu_warp_scan_inc_i32", packed[ii])
                             rows_here[2 * ii] = packed_cnt & 65535
                             rows_here[2 * ii + 1] = (packed_cnt >> 16) & 65535
-                        for ii in T.unroll(4):
-                            ew = warp * 4 + ii
+                        for ii in T.unroll(2 * pairs):
+                            ew = warp * (2 * pairs) + ii
                             p1 = rows_here[ii]
                             if lane < R:
                                 exp_rank_prefix[ew, lane] = p1

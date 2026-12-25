@@ -21,12 +21,14 @@ def pack_experts(config, l1, l2, *, group=None, placement=None):
     original owners are linear, then slot i on rank r owns expert EP*i+r.
     EP32 accepts a per-layer slot-major placement (768 logical IDs, -1
     for unused slots). Its packed FC1 tuple also carries the rank-local LUT.
+    With row12s, the projections may use lossless 4-bit scale offsets.
+    The packed pair is specific to the selected configuration.
     Never pass already packed tensors through this function.
     """
     if config.activation == "situ" and config.ep_size == 32:
         from .ep32 import pack
 
-        return pack(l1, l2, group=group, placement=placement)
+        return pack(l1, l2, group=group, placement=placement, row12s=config.ep32_row12s)
     if placement is not None:
         raise ValueError("Only EP32 SiTU accepts a placement")
     if config.mode != "routed":

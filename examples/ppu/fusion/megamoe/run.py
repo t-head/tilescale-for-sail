@@ -28,6 +28,7 @@ def parse_args():
     parser.add_argument("--philox", action="store_true", help="Select the EP64 W4A8 Philox schedule only")
     parser.add_argument("--ragged", action="store_true", help="Leave rank 0 empty and vary other local counts")
     parser.add_argument("--shared", action="store_true", help="Also run the Qwen4.5 shared FP8 branch")
+    parser.add_argument("--row12s", action="store_true", help="Use the fixed 160-row EP32 compact dispatch and packed scales")
     parser.add_argument("--iters", type=int, default=0, help="Optional graph replay count for timing")
     parser.add_argument("--dry-run", action="store_true", help="Print plans without importing torch")
     args = parser.parse_args()
@@ -37,6 +38,8 @@ def parse_args():
         parser.error("--philox requires EP64 W4A8")
     if args.shared and args.case not in ("qwen45", "qwen45-ep32"):
         parser.error("--shared is specific to Qwen4.5")
+    if args.row12s and (args.case != "qwen45-ep32" or args.ragged or args.capacity not in (None, 160) or set(args.tokens) != {160}):
+        parser.error("--row12s requires --case qwen45-ep32 --tokens 160 without --ragged")
     if (args.case == "custom") != (args.shape is not None):
         parser.error("Use --shape EP H I E TOPK with --case custom only")
     return args
@@ -46,7 +49,7 @@ def settings(args, rows):
     cap = args.capacity if args.capacity is not None else max(1, rows)
     profile = args.profile
     if args.case in ("qwen45", "qwen45-ep32"):
-        cfg = MegaMoEConfig.qwen45(cap, ep_size=32 if args.case == "qwen45-ep32" else 16)
+        cfg = MegaMoEConfig.qwen45(cap, ep_size=32 if args.case == "qwen45-ep32" else 16, row12s=args.row12s)
     elif args.case == "ep8-prefill":
         cfg = MegaMoEConfig.rsinfer_prefill(cap)
         if profile == "auto":
@@ -152,6 +155,13 @@ def run(cfg, plan, group, bound, packed, shared, args):
         with torch.cuda.graph(graph):
             forward()
         # The graph must consume updated buffers, including on an empty rank.
+        if args.row12s:
+            ids.fill_(-1)
+            taken.zero_()
+            out.fill_(float("nan"))
+            graph.replay()
+            check_result(True)
+            ids.copy_(original)
         taken.zero_()
         out.fill_(float("nan"))
         graph.replay()

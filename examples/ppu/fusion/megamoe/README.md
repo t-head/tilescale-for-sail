@@ -42,6 +42,14 @@ finally:
 - [ATREX EP8](../../../../tilescale/ppu/kernels/ep/ep8_megamoe.py) 使用同机八卡。创建计划时传入 `weights`、`session` 和 `stack`，前向调用 `plan(x)`。调用方管理 SailShmem 会话和 ExitStack。
 - [ATREX EP16](../../../../tilescale/ppu/ep16/) 使用双机各八卡和 Fabric 窗口。默认 `general`，均衡路由可选 `balanced`。前向传入输入、router 权重、路由专家权重与缩放、偏置和共享专家权重。输出缓冲在下一次调用时复用。
 
+### EP32 固定 160 行解码
+
+所有 rank 都有 160 行时，可用 `MegaMoEConfig.qwen45(160, ep_size=32, row12s=True)` 创建配置。用同一配置调用 `pack_experts` 和 `create_megamoe`，然后按原来的 `mega_moe` 接口传入逻辑 Top-K 编号和权重。模型侧的门控和 Top-K 计算由调用方负责。默认配置不变，变长和空卡请继续使用默认计划。
+
+每个 token 的有效专家 ID 必须互异。每个源 rank 发给同一物理专家的计数最多为 160，能用一个字节表示。派发前在量化输入时一次性生成物理路由，32 个发送块发布带轮次标记的双缓冲计数，12 个 warp 各读取两个专家的计数。屏蔽位置用 `-1`，也支持整行 `padding`。
+
+权重打包时按投影检查 UE8M0 字节跨度。跨度不超过 15 时用四位偏移无损编码，并校验还原值。FC1 超出范围时只压缩 FC2，FC2 超出范围时两者均保留原尺度。图捕获前用实际打包结果预热每种布局。不要跨配置复用打包权重或在同一个通信组中混用不同的调度。
+
 ## 运行用例
 
 在安装了对应版本的环境中运行。多机命令每台执行一次，`NODE_RANK` 从 0 开始。各机使用同一组 rendezvous 地址和端口。尚无设备时可在任意用例后加 `--dry-run`，改用普通 Python 查看选桶和调度。
@@ -60,6 +68,7 @@ run_multi() {
 }
 run_multi 2 --case qwen45 --capacity 512 --tokens 0 1 32 160 256 512 --iters 100
 run_multi 2 --case qwen45 --capacity 512 --tokens 1 160 512 --shared --ragged --iters 100
+run_multi 4 --case qwen45-ep32 --tokens 160 --shared --row12s --iters 100
 run_multi 2 --case custom --shape 16 1024 512 64 4 --capacity 64 --tokens 1 16 64 --ragged
 run_multi 8 --case ep64-w4a4 --tokens 16 32 64 128 256 512 1024
 run_multi 8 --case ep64-w4a8 --tokens 32 64 128 256 512 1024 --philox
