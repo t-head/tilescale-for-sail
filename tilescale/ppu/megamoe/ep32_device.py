@@ -6,7 +6,7 @@
 FC1_WEIGHT_ROWS_PER_TILE = 1024
 
 
-_PRELUDE = r"""
+INPUT_EP32 = r"""
 #include <hggc_bf16.h>
 
 static __device__ __forceinline__ uint8_t ts_pair(float lo, float hi) {
@@ -64,6 +64,11 @@ static __device__ __forceinline__ void ts_pull_input(uint64_t row, int local,
     }
 }
 
+"""
+
+_PRELUDE = (
+    INPUT_EP32
+    + r"""
 // The two adjacent accumulators belong to the same lane.
 static __device__ __forceinline__ float ts_gate(const float* p) {
     float g = p[0], u = p[1];
@@ -115,6 +120,58 @@ static __device__ __forceinline__ void load_fc1_weight(
 
 // K128 MXFP4 panels carry 64 bytes per row and two packed K64 scales.
 // Rows are padded to M. All scale copies are aligned to eight uint16s.
+"""
+)
+
+GATE_EP32 = r"""
+// A group of four lanes owns an MX block of 32 adjacent SiTU values.
+// Each lane contributes eight interleaved pairs of gate/up accumulators.
+static __device__ __forceinline__ unsigned ts_gate_block(const float* a,
+                                                         unsigned& e) {
+    float y[8];
+    unsigned peak = 0x2edbe6ffu;
+#if EP_SIZE == 32
+    // Batch independent sigmoid instructions before using their results.
+    float gate[8], up[8], sig[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        gate[j] = __ppu_sgmdf(.5f * a[4 * j]) * 2.f - 1.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        sig[j] = __ppu_sgmdf(a[4 * j]);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        up[j] = __ppu_sgmdf(.08f * a[4 * j + 1]) * 2.f - 1.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        y[j] = (100.f * gate[j]) * (sig[j] * up[j]);
+
+    peak = max(peak, max(max(__float_as_uint(fabsf(y[0])),
+                             __float_as_uint(fabsf(y[1]))),
+                         max(__float_as_uint(fabsf(y[2])),
+                             __float_as_uint(fabsf(y[3])))));
+    peak = max(peak, max(max(__float_as_uint(fabsf(y[4])),
+                             __float_as_uint(fabsf(y[5]))),
+                         max(__float_as_uint(fabsf(y[6])),
+                             __float_as_uint(fabsf(y[7])))));
+#else
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        y[i] = ts_gate(a + 4 * i);
+        peak = max(peak, __float_as_uint(fabsf(y[i])));
+    }
+#endif
+    peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 1, 4));
+    peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 2, 4));
+    e = (peak - 0x01400000u + 0x007fffffu) >> 23;
+    float inv = __uint_as_float((254u - e) << 23);
+    unsigned v = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        v |= unsigned(ts_pair(y[2 * i] * inv, y[2 * i + 1] * inv)) << (i * 8);
+    return v;
+}
+
 """
 
 PROJECTIONS_EP32 = (
@@ -182,54 +239,9 @@ static __device__ __forceinline__ void ts_stage_wait() {
 #include <tl_templates/ppu/hggc_fp4.h>
 #include <tl_templates/ppu/copy.h>
 #include <tl_templates/ppu/ldsm.h>
-// A group of four lanes owns an MX block of 32 adjacent SiTU values.
-// Each lane contributes eight interleaved pairs of gate/up accumulators.
-static __device__ __forceinline__ unsigned ts_gate_block(const float* a,
-                                                         unsigned& e) {
-    float y[8];
-    unsigned peak = 0x2edbe6ffu;
-#if EP_SIZE == 32
-    // Batch independent sigmoid instructions before using their results.
-    float gate[8], up[8], sig[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-        gate[j] = __ppu_sgmdf(.5f * a[4 * j]) * 2.f - 1.f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-        sig[j] = __ppu_sgmdf(a[4 * j]);
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-        up[j] = __ppu_sgmdf(.08f * a[4 * j + 1]) * 2.f - 1.f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-        y[j] = (100.f * gate[j]) * (sig[j] * up[j]);
-
-    peak = max(peak, max(max(__float_as_uint(fabsf(y[0])),
-                             __float_as_uint(fabsf(y[1]))),
-                         max(__float_as_uint(fabsf(y[2])),
-                             __float_as_uint(fabsf(y[3])))));
-    peak = max(peak, max(max(__float_as_uint(fabsf(y[4])),
-                             __float_as_uint(fabsf(y[5]))),
-                         max(__float_as_uint(fabsf(y[6])),
-                             __float_as_uint(fabsf(y[7])))));
-#else
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        y[i] = ts_gate(a + 4 * i);
-        peak = max(peak, __float_as_uint(fabsf(y[i])));
-    }
-#endif
-    peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 1, 4));
-    peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 2, 4));
-    e = (peak - 0x01400000u + 0x007fffffu) >> 23;
-    float inv = __uint_as_float((254u - e) << 23);
-    unsigned v = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        v |= unsigned(ts_pair(y[2 * i] * inv, y[2 * i + 1] * inv)) << (i * 8);
-    return v;
-}
-
+"""
+    + GATE_EP32
+    + r"""
 template <int Rows, bool RefillBOnLastRow = false>
 struct TsK64 {
     unsigned a[4][4], b[4][4], sa, sb;

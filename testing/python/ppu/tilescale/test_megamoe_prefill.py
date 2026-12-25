@@ -26,6 +26,9 @@ class TestPrefill(unittest.TestCase):
                 schedule = select_schedule(cfg, "prefill")
                 self.assertTrue(schedule.is_prefill)
                 self.assertEqual((schedule.backend, schedule.tile_rows), (name, tile))
+                compatible = select_schedule(cfg, "prefill_compat")
+                self.assertTrue(compatible.is_prefill)
+                self.assertEqual((compatible.backend, compatible.tile_rows), ("prefill", tile))
                 if high > 4096:
                     self.assertEqual(select_schedule(cfg), schedule)
                     for profile in ("staged", "pipeline", "dma", "m32"):
@@ -38,6 +41,8 @@ class TestPrefill(unittest.TestCase):
                 MegaMoEConfig.rsinfer_prefill(t)
 
     def test_reject_incompatible_abi(self):
+        with self.assertRaises(ValueError):
+            select_schedule(MegaMoEConfig.rsinfer(64), "prefill_compat")
         for change in (
             dict(ep_size=16),
             dict(hidden=4096),
@@ -79,6 +84,16 @@ class TestPrefill(unittest.TestCase):
         name = "tilescale.ppu.megamoe.prefill"
         with patch.dict(sys.modules, {"torch": torch, "torch.distributed": torch.distributed, "deep_gemm": dg, name + ".publish": Mock()}):
             pf = import_module(name)
+            from pathlib import Path
+
+            flags = pf.build.compiler_flags
+            native = flags(Path("hgcc"))
+            wrapper = flags(Path("nvcc"))
+            self.assertIn("-arch=ppu_15", native)
+            self.assertNotIn("-arch=sm_89", native)
+            self.assertIn("-arch=sm_89", wrapper)
+            self.assertEqual(wrapper[wrapper.index("-x") + 1], "cu")
+            self.assertIn("-D__ppu_bfloat16=__nv_bfloat16", wrapper)
             with (
                 patch.object(pf, "compile_stage", return_value=(Mock(), 1, (512, 0, 1, 2, 3, 4))),
                 patch.object(pf.ctypes, "CDLL", return_value=Mock()),

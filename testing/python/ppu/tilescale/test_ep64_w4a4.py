@@ -11,10 +11,32 @@ from unittest.mock import Mock, create_autospec, patch
 import torch
 
 from tilescale.ppu.ep64.weights import view_mxfp4_projection
+from tilescale.ppu.ep64 import w4a4_policy
 from tilescale.ppu.megamoe import MegaMoEConfig, create_megamoe, select_schedule
 
 
 class TestEP64MXFP4(unittest.TestCase):
+    def test_policy_boundaries(self):
+        for rows in range(1537):
+            schedule = w4a4_policy(rows)
+            self.assertEqual(schedule.tile_rows, 32 if rows <= 20 else 64 if rows <= 48 else 128)
+            self.assertEqual(schedule.dispatch_blocks, 48 if rows <= 48 else 16 if rows <= 64 else 88)
+            self.assertEqual(schedule.gather_head, 4 if rows >= 256 else 0)
+            self.assertEqual(w4a4_policy(rows, shared=True).gather_head, 0)
+            self.assertEqual(schedule.register_fc1, rows in (512, 1024))
+            self.assertEqual(schedule.unroll_fc2, 21 <= rows <= 48 or rows >= 65)
+            self.assertEqual(schedule.unroll_fc1, 21 <= rows <= 48 or 65 <= rows <= 512)
+            split = w4a4_policy(rows, projection_schedule="overlap")
+            if rows < 512:
+                self.assertEqual(split, schedule)
+            else:
+                self.assertEqual((split.projection_schedule, split.gather_head, split.register_fc1), ("overlap", 0, False))
+        for rows in (-1, 1537, True, 4.5):
+            with self.assertRaises(ValueError):
+                w4a4_policy(rows)
+        with self.assertRaises(ValueError):
+            w4a4_policy(512, projection_schedule="invalid")
+
     def test_opt_in(self):
         self.assertEqual(MegaMoEConfig.rsinfer_ep64().ep64_activation_bits, 8)
         cfg = MegaMoEConfig.rsinfer_ep64(1536, activation_bits=4)

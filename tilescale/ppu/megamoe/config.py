@@ -30,6 +30,7 @@ class MegaMoEConfig:
     ep64_activation_bits: int = 8
     ep64_philox: bool = False
     activation: str = "swiglu"
+    ep32_row12s: bool = False
 
     def __post_init__(self):
         if type(self.ep64_activation_bits) is not int or self.ep64_activation_bits not in (4, 8):
@@ -43,6 +44,10 @@ class MegaMoEConfig:
             raise ValueError("MegaMoE dimensions must be positive integers")
         if self.num_experts % self.ep_size or self.top_k > self.num_experts:
             raise ValueError("Physical experts must divide evenly across ranks and cover top_k")
+        if type(self.ep32_row12s) is not bool or (
+            self.ep32_row12s and (self.activation != "situ" or self.ep_size != 32 or self.capacity != 160)
+        ):
+            raise ValueError("row12s requires Qwen4.5 EP32 with exactly 160 rows on every rank")
         if self.activation == "situ":
             if (
                 self.mode != "routed"
@@ -122,9 +127,9 @@ class MegaMoEConfig:
         return self.ep_size, self.capacity, self.hidden, self.intermediate, self.local_experts, self.top_k
 
     @classmethod
-    def qwen45(cls, capacity=512, *, ep_size=16):
+    def qwen45(cls, capacity=512, *, ep_size=16, row12s=False):
         """EP16/32 MXFP4, logical IDs, SiTU 4/25 and optional independent shared FP8 MLP."""
-        return cls(ep_size, 2560, 2560, 640, 10, capacity, activation_clamp=None, activation="situ")
+        return cls(ep_size, 2560, 2560, 640, 10, capacity, activation_clamp=None, activation="situ", ep32_row12s=row12s)
 
     @classmethod
     def atrex(cls, ep_size):
@@ -251,11 +256,15 @@ def select_schedule(config, profile="auto"):
             return EP16_BALANCED
     elif config.mode == "routed":
         # Preserve the previous auto policy for all existing buckets (<=4K).
-        if profile == "prefill" or config.capacity > 4096:
-            if profile not in ("prefill", "auto") or not config.supports_prefill:
+        if profile in ("prefill", "prefill_compat") or config.capacity > 4096:
+            if profile not in ("prefill", "prefill_compat", "auto") or not config.supports_prefill:
                 raise ValueError(f"Unsupported EP8 prefill configuration or profile: {config}, {profile}")
             rows = config.capacity
             backend = "prefill_cross" if rows == 32768 else "prefill_packed" if rows >= 4096 else "prefill"
+            # Keep both projections on the original SDK layout when the private
+            # producer/consumer ABI used by the packed kernels is unavailable.
+            if profile == "prefill_compat":
+                backend = "prefill"
             return Schedule(backend, 39, tile_rows={140: 32, 280: 64}.get(rows, 256))
         if profile == "staged":
             return STAGED
@@ -282,7 +291,10 @@ def select_schedule(config, profile="auto"):
                 # At ~12 rows/expert, some experts already spill past 16.
                 # Only adjacent tiles of the same expert share a weight panel.
                 assignments = config.capacity * config.top_k
-                plan = PAIRED if assignments >= 12 * config.local_experts else SINGLE
+                # EP8 E416 can have a hot expert even at T16/T32. M32 shares
+                # its weights across adjacent tiles and retains the M16 tail.
+                short_rsinfer = not dma and config.capacity in (16, 32) and config == MegaMoEConfig.rsinfer(config.capacity)
+                plan = PAIRED if short_rsinfer or assignments >= 12 * config.local_experts else SINGLE
                 return Schedule("dma", 312, tile_rows=plan.tile_rows) if dma else plan
         if profile == "auto":
             return STAGED

@@ -4,6 +4,7 @@
 """EP32 persistent block wavefront. A block is one expert's padded M tile."""
 
 from functools import lru_cache
+from pathlib import Path
 
 import tilelang
 
@@ -14,7 +15,7 @@ except ImportError:
 
 from . import ep32_dispatch as d
 from ..ep16.qwen45.device import INTRINSICS
-from .ep32_device import FC1_WEIGHT_ROWS_PER_TILE, PROJECTIONS_EP32
+from .ep32_device import FC1_WEIGHT_ROWS_PER_TILE, GATE_EP32, INPUT_EP32, PROJECTIONS_EP32
 
 PIPE_EP32 = r"""
 template <int W>
@@ -88,7 +89,7 @@ template <int W, bool G, bool D>
 static __device__ __forceinline__ void wavefront(
     void* sm, int* ticket, int* cursor, int* ready, const int* queue,
     const int* bases, const int* prefix, const int64_t* peers, int rank, int nt,
-    uint64_t off, int m, int dynamic_parts, int gu, int ud, uint64_t* tags,
+    uint64_t off, int m, int origins, int gu, int ud, uint64_t* tags,
     unsigned char* a, uint16_t* sa, const void* w1, const void* s1,
     unsigned char* mid, uint16_t* ms, const void* w2, const void* s2) {
     int parts = GATHER_PARTS;
@@ -153,6 +154,27 @@ static __device__ __forceinline__ void wavefront(
             pull_rows<W>(peers, off, rank, e, row, v, stripe, parts, prefix, bases,
                          tags, a, sa, m);
             handoff(joint);
+#ifdef PACK_UP
+        } else {
+          const bool up = stripe < parts + 20;
+          const int first = merged && mark == 2 ? other : tile;
+          const int start = queue[first * 3 + 1];
+          const int rows = merged ? v + (queue[other * 3 + 2] & 127) : v;
+          const int block = up ? stripe - parts : stripe - parts - 20;
+          const int col =
+              merged ? ((mark - 1) * (up ? 20 : 10) + block) * 128 : block * 256;
+          if (up) {
+            await_count(joint, merged ? 2 * parts : parts);
+            dynflex::run_tile<5120, PACK_UP>(static_cast<char*>(sm), a, w1, sa, s1, m, e, col,
+                                   start, rows, origins & 255, mid, ms, nullptr, 0);
+            handoff(joint + 1);
+          } else {
+            await_count(joint + 1, merged ? 40 : 20);
+            dynflex::run_tile<2560, true>(static_cast<char*>(sm), mid, w2, ms, s2, m, e, col,
+                                 start, rows, origins >> 8, nullptr, nullptr, tags,
+                                 off + OUT_OFF * 4);
+          }
+#else
         } else if (stripe < parts + 20) {
             if (G) await_count(joint, merged ? 2*parts : parts);
             int b = stripe - parts;
@@ -193,6 +215,7 @@ static __device__ __forceinline__ void wavefront(
                 dn_pipe<3, 2560, 2560>(sm, mid, w2, ms, s2, m, e, b * 256, row, peers,
                                    tags + row, v, rank, off + OUT_OFF * 4 + b * 512,
                                    0, 0, 0, 0, 0);
+#endif
         }
     }
 }
@@ -200,7 +223,8 @@ static __device__ __forceinline__ void wavefront(
 
 
 @lru_cache(maxsize=3)
-def build_pipe():
+def build_pipe(packed_up=None):
+    """None uses full scales. False packs FC2 only. True packs both projections."""
     R, gather_parts = 32, 4
     # 20 FC1 stripes and ten FC2 stripes per tile.
     cut = 64
@@ -209,7 +233,13 @@ def build_pipe():
     max_tiles = 2584
     max_rows = max_tiles * 64
     _, top, _, xoff, out, _, stride, _ = d.window_layout(R)
-    source = INTRINSICS + PROJECTIONS_EP32 + PAIRED_FC1 + PIPE_EP32
+    if packed_up is None:
+        source = INTRINSICS + PROJECTIONS_EP32 + PAIRED_FC1 + PIPE_EP32
+    else:
+        projection = Path(__file__).with_name("ep32_dynflex.cuh").read_text()
+        source = INTRINSICS + INPUT_EP32 + GATE_EP32 + projection + f"\n#define PACK_UP {int(packed_up)}\n" + PIPE_EP32
+    up_planes = 20 if packed_up else 40
+    down_planes = 40 if packed_up is None else 20
     for k, v in [
         ("EP_SIZE", R),
         ("FC1_WEIGHT_TILE_ROWS", FC1_WEIGHT_ROWS_PER_TILE),
@@ -244,11 +274,11 @@ def build_pipe():
             a: T.Tensor((max_rows, 1280), T.uint8),
             sa: T.Tensor((40, max_rows), T.uint16),
             w1: T.Tensor((local * 5120, 1280), T.int8),
-            s1: T.Tensor((local * 40, 5120), T.uint16),
+            s1: T.Tensor((local * up_planes, 5120), T.uint16),
             mid: T.Tensor((max_rows, 1280), T.uint8),
             ms: T.Tensor((40, max_rows), T.uint16),
             w2: T.Tensor((local * 2560, 1280), T.int8),
-            s2: T.Tensor((local * 40, 2560), T.uint16),
+            s2: T.Tensor((local * down_planes, 2560), T.uint16),
             tags: T.Tensor((max_rows,), T.uint64),
             queue: T.Tensor((max_tiles, 3), T.int32),
             ready: T.Tensor((max_tiles, 3), T.int32),
@@ -257,7 +287,7 @@ def build_pipe():
             peers: T.Tensor((R,), T.int64),
             state: T.Tensor((d.ST_TOTAL,), T.int32),
             rank: T.int32,
-            parts: T.int32,
+            origins: T.int32,
             gu: T.int32,
             ud: T.int32,
         ):
@@ -284,7 +314,7 @@ def build_pipe():
                     nt,
                     T.cast((2 * R * d.FLAG_STRIDE_U32) + slot * stride, "uint64") * T.uint64(4),
                     max_rows,
-                    parts,
+                    origins,
                     gu,
                     ud,
                     T.access_ptr(tags[0], "rw"),

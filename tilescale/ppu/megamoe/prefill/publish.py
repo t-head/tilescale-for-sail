@@ -67,13 +67,19 @@ def compile_input(dg: Any, rows: int) -> Path:
     root = Path(tilelang.__file__).parent
     generated = generate(rows, blocks, threads, width)
     i = generated.index('extern "C" __global__')
+    preamble = generated[:i]
+    if cc.name == "nvcc":
+        # The issue kernel uses only builtins and the helpers in publish.h.
+        # Do not mix native HGGC headers with the SAIL CUDA wrapper's runtime.
+        preamble = "#include <cuda_runtime.h>\nusing uchar = unsigned char;\n"
+        src = src.removeprefix("#include <hggc_runtime.h>\n")
     code = (
-        generated[:i]
+        preamble
         + src
         + "\n"
         + generated[i:]
         + f"""
-extern "C" int launch(const ushort* a,const int64_t* b,const float* c,const int64_t* p,hggcStream_t stream){{
+extern "C" int launch(ushort* a,int64_t* b,float* c,int64_t* p,hggcStream_t stream){{
     issue_kernel<<<{blocks},{threads},0,stream>>>(a,b,c,p);
     return int(hggcGetLastError());
 }}

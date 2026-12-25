@@ -53,7 +53,9 @@ class TestMegaMoE(unittest.TestCase):
             (4096, 1024, 10, 4, 16),
             (4096, 1024, 10, 64, 32),
             (4096, 1024, 10, 256, 32),
-            (5120, 2304, 6, 16, 16),
+            (5120, 2304, 6, 16, 32),
+            (5120, 2304, 6, 32, 32),
+            (5120, 2304, 6, 24, 16),
             (5120, 2304, 6, 128, 32),
             (4096, 1536, 6, 103, 16),
             (4096, 1536, 6, 104, 32),
@@ -70,6 +72,14 @@ class TestMegaMoE(unittest.TestCase):
         self.assertEqual(select_schedule(replace(cfg, num_experts=1024)).tile_rows, 16)
         self.assertEqual(select_schedule(cfg, "m16").tile_rows, 16)
         self.assertEqual(select_schedule(cfg, "m32").tile_rows, 32)
+
+    def test_short_rsinfer_overrides(self):
+        for cap in (16, 32):
+            cfg = MegaMoEConfig.rsinfer(cap)
+            self.assertEqual(select_schedule(cfg), select_schedule(cfg, "m32"))
+            self.assertEqual(select_schedule(cfg, "m16").tile_rows, 16)
+            self.assertEqual(select_schedule(cfg, "dma").backend, "dma_narrow")
+            self.assertEqual(select_schedule(replace(cfg, num_experts=512)).tile_rows, 16)
 
     def test_projection_bounds(self):
         cfg = MegaMoEConfig.rsinfer(128)

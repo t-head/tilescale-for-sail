@@ -74,7 +74,7 @@ def vector_q(
     tl.store(q + t * 2560 + col, tl.reshape((v * inv[:, None]).to(tl.float8e4nv), (B,)))
 
 
-def pack(fc1, fc2, *, group, placement=None):
+def pack(fc1, fc2, *, group, placement=None, row12s=False):
     """Pack MXFP4 and stripe logical expert IDs before capture."""
     _check_group(group)
     world = 32
@@ -117,11 +117,18 @@ def pack(fc1, fc2, *, group, placement=None):
         return slots, targets, lookup, (transform(fc1, 5120), transform(fc2, 2560))
 
     slots, targets, lookup, prepared = collectively(group, prepare)
-    agree(slots, group)
+    agree((slots, row12s), group)
     lut = torch.tensor(lookup, device="cuda", dtype=torch.int32)
     owned = interleave(prepared, group, targets)
     local = len(targets)
-    return (*repack(owned[0], tiled_fc1=True), lut), repack(owned[1])
+    w1, s1 = repack(owned[0], tiled_fc1=True)
+    w2, s2 = repack(owned[1])
+    if row12s:
+        from .ep32_scales import pack_scales
+
+        s1, s2, origins = pack_scales(s1, s2)
+        return (w1, s1, lut, origins), (w2, s2)
+    return (w1, s1, lut), (w2, s2)
 
 
 def interleave(weights, group, targets):
@@ -195,9 +202,16 @@ class EP32Experts:
         # All tiles use the same gather / FC1 / FC2 pipeline.
         # EP32 striped keeps enough ready Gather blocks to feed the projections.
 
-        flow = pipeline.build_pipe()
+        row12s = config.ep32_row12s
+        if row12s:
+            from .ep32_row12s import build_pack
+
+            pack_routes = build_pack()
+            codes = buf(160, 10)
+        else:
+            default_flow = pipeline.build_pipe(None)
         self.state = state
-        new_disp = d.build_dispatch()
+        new_disp = d.build_dispatch(row12s=row12s)
         no_pad = buf(512, dt=torch.uint8)
         self.x = buf(1, 2560, dt=torch.bfloat16)
         empty_idx = buf(1, 10, dt=torch.int32)
@@ -215,13 +229,22 @@ class EP32Experts:
             if not t:
                 x, ids, score = self.x, empty_idx, empty_w
             lut = fc1[2]
+            origins = fc1[3] if row12s else 0
+            if row12s:
+                # Layer-local specialization by shape only. Never read a scale on replay.
+                packed_up = fc1[1].size(1) == 20 if fc2[1].size(1) == 20 else None
+                flow = pipeline.build_pipe(packed_up)
+            else:
+                flow = default_flow
             fc1 = fc1[0].view(-1, 1280), fc1[1].view(-1, 5120)
             fc2 = fc2[0].view(-1, 1280), fc2[1].view(-1, 2560)
             mask = no_pad[: max(t, 1)] if padding is None or not t else padding.view(torch.uint8)
+            if row12s:
+                pack_routes(x.view(torch.uint32), ids, lut, mask, codes, peers, state, r)
             new_disp(
                 x.view(torch.uint32),
                 ids,
-                ids.view(-1),
+                codes.view(-1) if row12s else ids.view(-1),
                 lut,
                 mask,
                 score,
@@ -254,7 +277,7 @@ class EP32Experts:
                 peers,
                 state,
                 r,
-                24,
+                origins,
                 6,
                 20,
             )
@@ -313,6 +336,8 @@ class EP32Experts:
         if self.ipc is None:
             raise RuntimeError("EP32 plan is closed")
         t = x.shape[0]
+        if self.config.ep32_row12s and t != 160:
+            raise ValueError("row12s requires exactly 160 rows on every rank")
         if t > self.config.capacity:
             raise ValueError("EP32 input exceeds the configured capacity")
         if torch.cuda.current_device() != self.device.index:
@@ -331,13 +356,21 @@ class EP32Experts:
             q, scales = quantized
             check(q, (t, 2560), torch.float8_e4m3fn)
             check(scales, (20, t), torch.float32)
+        if len(l1) != (4 if self.config.ep32_row12s else 3) or len(l2) != 2:
+            raise ValueError("Use pack_experts with the same EP32 configuration as the plan")
         check(l1[2], (640,), torch.int32)
         check(weights, (t, 10), torch.float32)
         if taken is not None:
             check(taken, (24,), torch.int32)
-        for (w, sf), n in ((l1[:2], 5120), (l2, 2560)):
+        planes = (l1[1].size(1), l2[1].size(1))
+        if self.config.ep32_row12s:
+            if planes not in ((40, 40), (40, 20), (20, 20)) or type(l1[3]) is not int or not 0 <= l1[3] <= 65535:
+                raise ValueError("Invalid EP32 packed scale layout or origin")
+        elif planes != (40, 40):
+            raise ValueError("Standard EP32 requires full scale planes")
+        for (w, sf), n, p in ((l1[:2], 5120, planes[0]), (l2, 2560, planes[1])):
             check(w, (24, n, 1280), torch.int8, 128)
-            check(sf, (24, 40, n), torch.uint16, 16)
+            check(sf, (24, p, n), torch.uint16, 16)
         if shared_weights is not None:
             if shared_input is None or shared_output is None:
                 raise ValueError("Supply both shared_input and shared_output")

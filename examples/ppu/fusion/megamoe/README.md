@@ -42,6 +42,33 @@ finally:
 - [ATREX EP8](../../../../tilescale/ppu/kernels/ep/ep8_megamoe.py) 使用同机八卡。创建计划时传入 `weights`、`session` 和 `stack`，前向调用 `plan(x)`。调用方管理 SailShmem 会话和 ExitStack。
 - [ATREX EP16](../../../../tilescale/ppu/ep16/) 使用双机各八卡和 Fabric 窗口。默认 `general`，均衡路由可选 `balanced`。前向传入输入、router 权重、路由专家权重与缩放、偏置和共享专家权重。输出缓冲在下一次调用时复用。
 
+### EP32 固定 160 行解码
+
+所有 rank 都有 160 行时，可用 `MegaMoEConfig.qwen45(160, ep_size=32, row12s=True)` 创建配置。用同一配置调用 `pack_experts` 和 `create_megamoe`，然后按原来的 `mega_moe` 接口传入逻辑 Top-K 编号和权重。模型侧的门控和 Top-K 计算由调用方负责。默认配置不变，变长和空卡请继续使用默认计划。
+
+每个 token 的有效专家 ID 必须互异。每个源 rank 发给同一物理专家的计数最多为 160，能用一个字节表示。派发前在量化输入时一次性生成物理路由，32 个发送块发布带轮次标记的双缓冲计数，12 个 warp 各读取两个专家的计数。屏蔽位置用 `-1`，也支持整行 `padding`。
+
+权重打包时按投影检查 UE8M0 字节跨度。跨度不超过 15 时用四位偏移无损编码，并校验还原值。FC1 超出范围时只压缩 FC2，FC2 超出范围时两者均保留原尺度。图捕获前用实际打包结果预热每种布局。不要跨配置复用打包权重或在同一个通信组中混用不同的调度。
+
+## 如何选择调度
+
+优先使用 `profile="auto"`，在构图前按全组上界选定计划。输入分布、硬件和共享分支会影响实际耗时。不同精度的计划需要分别检查数值结果。
+
+| 场景 | 自动路径或推荐入口 | 对照方式 |
+|---|---|---|
+| EP8 E416 Decode | 4 行用 tiny，16 和 32 行用 M32，64 行用 affinity，256 行用 swap128 | 同一容量对比 `--profile m16` 和 `--profile m32`。256 行还可试 `pair8`。仅同机且符合约束时才可显式使用 DMA。 |
+| EP8 Prefill | 用 `rsinfer_prefill` 和 `profile="prefill"`，小桶、打包和跨块内核按全组上界选择 | 用 `--case ep8-prefill` 覆盖六个桶，小桶请勿省略 prefill 选择。 |
+| EP16 Qwen4.5 | 根据当前设备任务数缩短 Gather、FC1、FC2 之间的距离 | 用 `--shared` 与 `--ragged` 分别测共享分支和不等长输入。 |
+| EP32 Qwen4.5 | 变长用默认计划，固定 160 行可选 `row12s` | 传入相同的路由与权重分别运行默认配置和 `--row12s`。 |
+| EP64 W4A8 | 默认按负载选取策略，Philox 用 `--philox` | 对照时保持相同的全组上界，不能用单卡实际行数决定跨卡调度。 |
+| EP64 W4A4 | 默认 serial，512 和 1024 行在满足布局时可用寄存器 FC1 | 从 512 行起可以用 `--projection-schedule split`、`overlap` 或 `fold` 对照。 |
+
+### EP8 Prefill 的 SDK 兼容模式
+
+默认大容量调度需要与打包内核匹配的 DeepGEMM 头文件。若头文件已更新，可以显式传入 `profile="prefill_compat"`，让 FC1 和 FC2 都使用原始 SDK 布局。它保留原有容量分桶和工作区校验，不启用 4096 行及以上的私有打包或跨块优化。
+
+使用带 CUDA 接口的 SAIL DeepGEMM 时，可将 `DG_JIT_HGCC_COMPILER` 指向 SAIL SDK 自带的 `CUDA_SDK/bin/nvcc`。这是 SAIL 的兼容驱动，仍需 PPU SDK。请避免在编译环境中混入其他工具链的 C/C++ 头文件搜索路径。原生 HGGC 用户不需要设置这个变量。
+
 ## 运行用例
 
 在安装了对应版本的环境中运行。多机命令每台执行一次，`NODE_RANK` 从 0 开始。各机使用同一组 rendezvous 地址和端口。尚无设备时可在任意用例后加 `--dry-run`，改用普通 Python 查看选桶和调度。
@@ -60,12 +87,19 @@ run_multi() {
 }
 run_multi 2 --case qwen45 --capacity 512 --tokens 0 1 32 160 256 512 --iters 100
 run_multi 2 --case qwen45 --capacity 512 --tokens 1 160 512 --shared --ragged --iters 100
+run_multi 4 --case qwen45-ep32 --tokens 160 --shared --row12s --iters 100
+run_multi 1 --case ep8-decode --tokens 16 32 --routing skew --iters 100 --repeat 5
+run_multi 1 --case ep8-prefill --profile prefill_compat --tokens 140 280 1120 4096 8192 32768 --iters 5
+run_multi 2 --case qwen45 --capacity 512 --tokens 4 32 160 --routing random --shared --ragged --iters 100
 run_multi 2 --case custom --shape 16 1024 512 64 4 --capacity 64 --tokens 1 16 64 --ragged
 run_multi 8 --case ep64-w4a4 --tokens 16 32 64 128 256 512 1024
+run_multi 8 --case ep64-w4a4 --tokens 512 1024 --projection-schedule overlap --iters 100 --repeat 5
 run_multi 8 --case ep64-w4a8 --tokens 32 64 128 256 512 1024 --philox
 ```
 
 `--shape` 依次为 EP、H、I、专家总数、TopK。默认按每档上界选择计划，`--capacity` 让整轮复用同一计划。每档检查有效路由、全屏蔽、恢复后的专家计数与输出有限性。指定 `--iters` 后额外检查图重放，预热 10 次，再报告最慢 rank 的每次平均耗时（µs）。合成路由由随机排列生成，`--philox` 只选择调度策略。该示例用于接入检查，模型精度和对照性能见各自专项用例。
+
+`--routing uniform` 使用循环分配的专家编号，`random` 从随机分数中选择 Top-K，`skew` 对前 3 × Top-K 个专家增加偏置。三种输入均保证每行有效专家互异。`--repeat` 指定计时窗口数，报告各窗口最慢 rank 均时的中位数。EP64 的 `--dry-run` 还会显示当前上界对应的默认策略，方便在无设备时检查分块与调度边界。
 
 ## 专项对照
 

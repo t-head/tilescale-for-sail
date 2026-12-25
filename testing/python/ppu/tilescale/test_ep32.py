@@ -10,6 +10,51 @@ from tilescale.ppu.megamoe.placement import expert_layout
 
 
 class TestEP32(unittest.TestCase):
+    def test_row12s_contract(self):
+        cfg = MegaMoEConfig.qwen45(160, ep_size=32, row12s=True)
+        self.assertFalse(MegaMoEConfig.qwen45(160, ep_size=32).ep32_row12s)
+        self.assertEqual(select_schedule(cfg).blocks, 153)
+        for capacity, world in ((159, 32), (161, 32), (512, 32), (160, 16)):
+            with self.assertRaisesRegex(ValueError, "row12s"):
+                MegaMoEConfig.qwen45(capacity, ep_size=world, row12s=True)
+        with self.assertRaisesRegex(ValueError, "row12s"):
+            MegaMoEConfig(32, 2560, 2560, 640, 10, 160, ep32_row12s=True)
+        backend = SimpleNamespace(pack=Mock())
+        with patch.dict(sys.modules, {"tilescale.ppu.megamoe.ep32": backend}):
+            pack_experts(cfg, 1, 2, group="ep")
+            backend.pack.assert_called_once_with(1, 2, group="ep", placement=None, row12s=True)
+
+    def test_paired_scale_planes(self):
+        import torch
+
+        from tilescale.ppu.megamoe.ep32_scales import pack_scales
+
+        def scales(lo, cols):
+            # Different low and high nibbles in each byte expose swapped K64 planes.
+            raw = torch.arange(2 * 40 * cols * 2).reshape(2, 40, cols * 2)
+            raw = (raw + 3 * torch.arange(40)[None, :, None]) % 16 + lo
+            return raw.to(torch.uint8).view(torch.uint16)
+
+        up, down = scales(0, 16), scales(240, 8)
+        a, b, origins = pack_scales(up, down)
+        self.assertEqual(origins, 240 << 8)
+        for packed, original, origin in [(a, up, 0), (b, down, 240)]:
+            self.assertEqual(packed.size(1), 20)
+            codes = packed.view(torch.uint8)
+            decoded = torch.stack([codes & 15, codes >> 4], dim=2).flatten(1, 2) + origin
+            self.assertTrue(torch.equal(decoded, original.view(torch.uint8)))
+
+        up.view(torch.uint8)[0, 0, 0] = 16
+        a, b, origins = pack_scales(up, down)
+        self.assertIs(a, up)
+        self.assertEqual(b.size(1), 20)
+        self.assertEqual(origins, 240 << 8)
+        down.view(torch.uint8)[0, 0, 0] = 239
+        a, b, origins = pack_scales(up, down)
+        self.assertIs(a, up)
+        self.assertIs(b, down)
+        self.assertEqual(origins, 0)
+
     def test_schedule(self):
         for capacity in (1, 37, 160, 512):
             cfg = MegaMoEConfig.qwen45(capacity, ep_size=32)
@@ -46,6 +91,6 @@ class TestEP32(unittest.TestCase):
             create_megamoe(cfg, group="ep")
             backend.EP32Experts.assert_called_once_with(cfg, "ep", None)
             pack_experts(cfg, 1, 2, group="ep", placement="row")
-            backend.pack.assert_called_once_with(1, 2, group="ep", placement="row")
+            backend.pack.assert_called_once_with(1, 2, group="ep", placement="row", row12s=False)
         with self.assertRaises(ValueError):
             pack_experts(MegaMoEConfig.qwen45(), 1, 2, placement="row")
