@@ -63,6 +63,12 @@ finally:
 | EP64 W4A8 | 默认按负载选取策略，Philox 用 `--philox` | 对照时保持相同的全组上界，不能用单卡实际行数决定跨卡调度。 |
 | EP64 W4A4 | 默认 serial，512 和 1024 行在满足布局时可用寄存器 FC1 | 从 512 行起可以用 `--projection-schedule split`、`overlap` 或 `fold` 对照。 |
 
+### EP8 Prefill 的 SDK 兼容模式
+
+默认大容量调度需要与打包内核匹配的 DeepGEMM 头文件。若头文件已更新，可以显式传入 `profile="prefill_compat"`，让 FC1 和 FC2 都使用原始 SDK 布局。它保留原有容量分桶和工作区校验，不启用 4096 行及以上的私有打包或跨块优化。
+
+使用带 CUDA 接口的 SAIL DeepGEMM 时，可将 `DG_JIT_HGCC_COMPILER` 指向 SAIL SDK 自带的 `CUDA_SDK/bin/nvcc`。这是 SAIL 的兼容驱动，仍需 PPU SDK。请避免在编译环境中混入其他工具链的 C/C++ 头文件搜索路径。原生 HGGC 用户不需要设置这个变量。
+
 ## 运行用例
 
 在安装了对应版本的环境中运行。多机命令每台执行一次，`NODE_RANK` 从 0 开始。各机使用同一组 rendezvous 地址和端口。尚无设备时可在任意用例后加 `--dry-run`，改用普通 Python 查看选桶和调度。
@@ -83,6 +89,7 @@ run_multi 2 --case qwen45 --capacity 512 --tokens 0 1 32 160 256 512 --iters 100
 run_multi 2 --case qwen45 --capacity 512 --tokens 1 160 512 --shared --ragged --iters 100
 run_multi 4 --case qwen45-ep32 --tokens 160 --shared --row12s --iters 100
 run_multi 1 --case ep8-decode --tokens 16 32 --routing skew --iters 100 --repeat 5
+run_multi 1 --case ep8-prefill --profile prefill_compat --tokens 140 280 1120 4096 8192 32768 --iters 5
 run_multi 2 --case qwen45 --capacity 512 --tokens 4 32 160 --routing random --shared --ragged --iters 100
 run_multi 2 --case custom --shape 16 1024 512 64 4 --capacity 64 --tokens 1 16 64 --ragged
 run_multi 8 --case ep64-w4a4 --tokens 16 32 64 128 256 512 1024

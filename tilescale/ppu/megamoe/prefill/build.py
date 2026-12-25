@@ -139,8 +139,31 @@ def write_host_gcc_shim(tmp_path: Path, shim_text: str) -> list[str]:
     return ["-Xcompiler", f"-I{host_shim_dir}"]
 
 
+def compiler_flags(cc: Path) -> tuple[str, ...]:
+    """Support the SAIL SDK's CUDA compatibility driver for CUDA-flavoured DeepGEMM headers."""
+    if cc.name != "nvcc":
+        return _FLAGS
+    # This is the SAIL wrapper, not NVIDIA nvcc. Keep the PPU codegen options.
+    replacements = {"hg": "cu", "-arch=ppu_15": "-arch=sm_89"}
+    aliases = (
+        "FuncAttributeMaxDynamicSharedMemorySize",
+        "FuncSetAttribute",
+        "LaunchKernel",
+        "OccupancyMaxActiveBlocksPerMultiprocessor",
+        "Stream_t",
+        "Success",
+        "GetLastError",
+    )
+    return (
+        *(replacements.get(flag, flag) for flag in _FLAGS),
+        "-D__ppu_bfloat16=__nv_bfloat16",
+        "-D__ppu_bfloat162=__nv_bfloat162",
+        *(f"-Dhggc{name}=cuda{name}" for name in aliases),
+    )
+
+
 def compile_module(cc, inc, code, flags):
-    flags = [*_FLAGS, f"-I{inc / 'actlize_v1.0.0'}", f"-I{inc}", *flags]
+    flags = [*compiler_flags(cc), f"-I{inc / 'actlize_v1.0.0'}", f"-I{inc}", *flags]
     shim = host_gcc_shim_text()
     from ...jit import fingerprint
 

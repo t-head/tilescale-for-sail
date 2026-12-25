@@ -256,11 +256,15 @@ def select_schedule(config, profile="auto"):
             return EP16_BALANCED
     elif config.mode == "routed":
         # Preserve the previous auto policy for all existing buckets (<=4K).
-        if profile == "prefill" or config.capacity > 4096:
-            if profile not in ("prefill", "auto") or not config.supports_prefill:
+        if profile in ("prefill", "prefill_compat") or config.capacity > 4096:
+            if profile not in ("prefill", "prefill_compat", "auto") or not config.supports_prefill:
                 raise ValueError(f"Unsupported EP8 prefill configuration or profile: {config}, {profile}")
             rows = config.capacity
             backend = "prefill_cross" if rows == 32768 else "prefill_packed" if rows >= 4096 else "prefill"
+            # Keep both projections on the original SDK layout when the private
+            # producer/consumer ABI used by the packed kernels is unavailable.
+            if profile == "prefill_compat":
+                backend = "prefill"
             return Schedule(backend, 39, tile_rows={140: 32, 280: 64}.get(rows, 256))
         if profile == "staged":
             return STAGED
