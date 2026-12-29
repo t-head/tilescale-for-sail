@@ -48,9 +48,9 @@ __global__ void prepare_staged(Args a) {
     auto *dst = a.send + token * STRIDE;
     if (token < a.tokens) {
         for (int g = threadIdx.x / 32; g < H / 32; g += WARPS) {
-            float v = __bfloat162float(a.x[token * H + g * 32 + lane]);
-            BF scaled = __hmul(__float2bfloat16(__uint_as_float(warp_max(v))), __float2bfloat16(1.0f/6.0f));
-            unsigned ex = (__bfloat16_as_ushort(scaled) + 127u) >> 7;
+            float v = TS_PPU_BF162FLOAT(a.x[token * H + g * 32 + lane]);
+            BF scaled = __hmul(TS_PPU_FLOAT2BF16(__uint_as_float(warp_max(v))), TS_PPU_FLOAT2BF16(1.0f/6.0f));
+            unsigned ex = (TS_PPU_BF16_AS_USHORT(scaled) + 127u) >> 7;
             quant_group(v, ex, reinterpret_cast<uint8_t*>(dst) + g * 16);
             if (!lane) reinterpret_cast<uint8_t*>(dst + PACKED)[g] = ex;
         }

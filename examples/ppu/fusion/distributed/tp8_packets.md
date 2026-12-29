@@ -15,7 +15,7 @@ sdk=${PPU_SDK:-/usr/local/PPU_SDK}
 build=$(mktemp -d)
 cat tilescale/ppu/kernels/native/stream.hg "$d/packet.hg" > "$build/packet.hg"
 "$sdk/bin/hgcc" -x hg -arch=ppu_15 -shared -Xcompiler=-fPIC -std=c++17 -O3 \
-  -L"$sdk/lib" -lhggc "$build/packet.hg" -o "$build/pkt.so"
+  -I tilescale/ppu/include -L"$sdk/lib" -lhggc "$build/packet.hg" -o "$build/pkt.so"
 export TILESCALE_PACKET_LIB="$build/pkt.so"
 for mode in profile formal extra large; do
   MODE="$mode" timeout 600 torchrun --standalone --nproc-per-node=8 "$d/bench_p0.py"

@@ -26,10 +26,10 @@ __device__ __forceinline__ void encode_packet(Args a, int part, U32 *dst,
   if (token < a.tokens) {
     for (int g = shard * (H / 32 / Shards) + threadIdx.x / 32;
          g < (shard + 1) * (H / 32 / Shards); g += blockDim.x / 32) {
-      float v = __bfloat162float(a.x[token * H + g * 32 + lane]);
-      BF scaled = __hmul(__float2bfloat16(__uint_as_float(warp_max(v))),
-                         __float2bfloat16(1.0f / 6.0f));
-      unsigned ex = (__bfloat16_as_ushort(scaled) + 127u) >> 7;
+      float v = TS_PPU_BF162FLOAT(a.x[token * H + g * 32 + lane]);
+      BF scaled = __hmul(TS_PPU_FLOAT2BF16(__uint_as_float(warp_max(v))),
+                         TS_PPU_FLOAT2BF16(1.0f / 6.0f));
+      unsigned ex = (TS_PPU_BF16_AS_USHORT(scaled) + 127u) >> 7;
       quant_group(v, ex, packet_activation_group<Planes>(dst, g));
       if (!lane)
         reinterpret_cast<uint8_t *>(tail)[g] = ex;

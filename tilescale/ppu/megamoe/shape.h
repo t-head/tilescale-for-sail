@@ -5,6 +5,7 @@
 #include <hggc_bf16.h>
 #include <stdint.h>
 
+#include "../include/api_builtin.h"
 #include "../include/ppu_cg_helpers.h"
 #include "../include/ppu_mxfp4_helpers.h"
 

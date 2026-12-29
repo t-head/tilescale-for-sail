@@ -186,10 +186,10 @@ store_decode_fc2_peer(const Args &a, int row, int col0, int warp_col, int lane,
       U32 words[2];
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const auto lo = __float2bfloat16(acc[atom][j + 2 * p]);
-        const auto hi = __float2bfloat16(acc[atom][4 + j + 2 * p]);
-        words[j] = U32(__bfloat16_as_ushort(lo)) |
-                   (U32(__bfloat16_as_ushort(hi)) << 16);
+        const auto lo = TS_PPU_FLOAT2BF16(acc[atom][j + 2 * p]);
+        const auto hi = TS_PPU_FLOAT2BF16(acc[atom][4 + j + 2 * p]);
+        words[j] = U32(TS_PPU_BF16_AS_USHORT(lo)) |
+                   (U32(TS_PPU_BF16_AS_USHORT(hi)) << 16);
       }
       asm volatile("st.global.cg.v2.b32 [%0], {%1, %2};" ::"l"(dst),
                    "r"(words[0]), "r"(words[1])
@@ -212,10 +212,10 @@ stage_fc2_fragment(uint4 *tile, int row, int warp_col, int lane,
     U32 words[2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-      const auto lo = __float2bfloat16(acc[atom][j + 2 * p]);
-      const auto hi = __float2bfloat16(acc[atom][4 + j + 2 * p]);
-      words[j] =
-          U32(__bfloat16_as_ushort(lo)) | (U32(__bfloat16_as_ushort(hi)) << 16);
+      const auto lo = TS_PPU_FLOAT2BF16(acc[atom][j + 2 * p]);
+      const auto hi = TS_PPU_FLOAT2BF16(acc[atom][4 + j + 2 * p]);
+      words[j] = U32(TS_PPU_BF16_AS_USHORT(lo)) |
+                 (U32(TS_PPU_BF16_AS_USHORT(hi)) << 16);
     }
     *dst = {words[0], words[1]};
   }
@@ -343,7 +343,7 @@ project_decode_tile(const Args &a, int job, DecodeStage<KBlock> (&stages)[2]) {
             a.fc2 + row * N + col0 + warp_col + atom * 16 + lane % 4 * 4;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          dst[j] = __float2bfloat16(acc[atom][j % 2 * 4 + j / 2 + 2 * p]);
+          dst[j] = TS_PPU_FLOAT2BF16(acc[atom][j % 2 * 4 + j / 2 + 2 * p]);
         }
       }
     } else {
@@ -533,8 +533,8 @@ project_decode_pair_tile(const Args &a, int job,
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const int part = j % 2 * 4 + j / 2 + 2 * p;
-          dst[j] = __float2bfloat16(acc0[atom][part]);
-          dst[DECODE_ROWS * N + j] = __float2bfloat16(acc1[atom][part]);
+          dst[j] = TS_PPU_FLOAT2BF16(acc0[atom][part]);
+          dst[DECODE_ROWS * N + j] = TS_PPU_FLOAT2BF16(acc1[atom][part]);
         }
       }
     } else {

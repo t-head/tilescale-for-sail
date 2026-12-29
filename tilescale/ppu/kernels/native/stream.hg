@@ -1,3 +1,4 @@
+#include <api_builtin.h>
 #include <hggc/atomic>
 #include <hggc_bf16.h>
 #include <hggc_fp8.h>
@@ -42,8 +43,8 @@ __global__ void sum_peers(BF **src, BF **dst, int rank, int world, int n,
   if (i < n) {
     float sum = 0;
     for (int p = 0; p < world; ++p)
-      sum += __bfloat162float(src[p][i]);
-    BF y = __float2bfloat16(sum);
+      sum += TS_PPU_BF162FLOAT(src[p][i]);
+    BF y = TS_PPU_FLOAT2BF16(sum);
     if (two_shot) {
       for (int p = 0; p < world; ++p)
         dst[p][i] = y;
@@ -83,7 +84,7 @@ __global__ void attend(const BF *q, const BF *k, const BF *v, float *partial,
   float mass = first ? 0.f : out[d + 1];
   float num[4] = {}, query[4] = {};
   for (int j = lane; j < d; j += 32) {
-    query[j / 32] = __bfloat162float(q[row * d + j]);
+    query[j / 32] = TS_PPU_BF162FLOAT(q[row * d + j]);
     if (!first)
       num[j / 32] = out[j];
   }
@@ -92,13 +93,13 @@ __global__ void attend(const BF *q, const BF *k, const BF *v, float *partial,
     int base = (head * keys + i) * d;
     float dot = 0;
     for (int j = lane; j < d; j += 32)
-      dot += query[j / 32] * __bfloat162float(k[base + j]);
+      dot += query[j / 32] * TS_PPU_BF162FLOAT(k[base + j]);
     float score = warp_sum(dot) * rsqrtf(float(d));
     float next = fmaxf(score, peak);
     float a = expf(peak - next), b = expf(score - next);
     mass = mass * a + b;
     for (int j = lane; j < d; j += 32)
-      num[j / 32] = num[j / 32] * a + b * __bfloat162float(v[base + j]);
+      num[j / 32] = num[j / 32] * a + b * TS_PPU_BF162FLOAT(v[base + j]);
     peak = next;
   }
   for (int j = lane; j < d; j += 32)
@@ -133,7 +134,7 @@ __global__ void finalize(float *parts, BF *out, int rows, int d, int shards) {
     mass = mass * a + x[d + 1] * b;
     peak = next;
   }
-  out[row * d + j] = __float2bfloat16(mass ? num / mass : 0.f);
+  out[row * d + j] = TS_PPU_FLOAT2BF16(mass ? num / mass : 0.f);
 }
 
 extern "C" int attention_merge(hggcStream_t s, float *parts, BF *out, int rows,
@@ -159,17 +160,17 @@ __global__ void delta(BF *q, BF *k, BF *v, float *g, float *beta, float *state,
     float pred = 0, y = 0;
     for (int j = lane; j < d; j += 32) {
       acc[j / 32] *= decay;
-      pred += acc[j / 32] * __bfloat162float(k[i * d + j]);
+      pred += acc[j / 32] * TS_PPU_BF162FLOAT(k[i * d + j]);
     }
     float diff =
-        (__bfloat162float(v[i * width + col]) - warp_sum(pred)) * beta[i];
+        (TS_PPU_BF162FLOAT(v[i * width + col]) - warp_sum(pred)) * beta[i];
     for (int j = lane; j < d; j += 32) {
-      acc[j / 32] += diff * __bfloat162float(k[i * d + j]);
-      y += acc[j / 32] * __bfloat162float(q[i * d + j]);
+      acc[j / 32] += diff * TS_PPU_BF162FLOAT(k[i * d + j]);
+      y += acc[j / 32] * TS_PPU_BF162FLOAT(q[i * d + j]);
     }
     y = warp_sum(y);
     if (!lane)
-      out[i * width + col] = __float2bfloat16(y);
+      out[i * width + col] = TS_PPU_FLOAT2BF16(y);
   }
   for (int j = lane; j < d; j += 32)
     base[j * width] = acc[j / 32];
@@ -191,8 +192,8 @@ __global__ void weighted_sum(const BF *partials, const float *scores, BF *out,
   for (int j = threadIdx.x; j < width; j += blockDim.x) {
     float sum = 0;
     for (int slot = row * top; slot < (row + 1) * top; ++slot)
-      sum += __bfloat162float(partials[slot * width + j]) * scores[slot];
-    out[row * width + j] = __float2bfloat16(sum);
+      sum += TS_PPU_BF162FLOAT(partials[slot * width + j]) * scores[slot];
+    out[row * width + j] = TS_PPU_FLOAT2BF16(sum);
   }
 }
 
@@ -213,7 +214,7 @@ __global__ void quantize(const BF *x, uint8_t *bytes, void *meta, int groups,
   float peak = 1.e-30f;
   int offset = id * span;
   for (int j = lane; j < span; j += 32)
-    peak = fmaxf(peak, fabsf(__bfloat162float(x[offset + j])));
+    peak = fmaxf(peak, fabsf(TS_PPU_BF162FLOAT(x[offset + j])));
   for (int i = 16; i; i /= 2)
     peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, i));
   // Match torch's scalar division (a rounded reciprocal followed by a
@@ -229,7 +230,7 @@ __global__ void quantize(const BF *x, uint8_t *bytes, void *meta, int groups,
   }
   for (int j = lane; j < span; j += 32)
     bytes[offset + j] = __hg_cvt_float_to_fp8(
-        __bfloat162float(x[offset + j]) / scale, __HG_SATFINITE, __HG_E4M3);
+        TS_PPU_BF162FLOAT(x[offset + j]) / scale, __HG_SATFINITE, __HG_E4M3);
 }
 
 extern "C" int pack_e4m3(hggcStream_t s, BF *x, uint8_t *bytes, void *meta,
@@ -281,12 +282,12 @@ __global__ void broadcast_stripe(const Packet *partial, Packet **out, int rank,
     Packet values = partial[p * packets + index];
 #pragma unroll
     for (int j = 0; j < 8; ++j)
-      acc[j] += __bfloat162float(values.x[j]);
+      acc[j] += TS_PPU_BF162FLOAT(values.x[j]);
   }
   Packet result;
 #pragma unroll
   for (int j = 0; j < 8; ++j)
-    result.x[j] = __float2bfloat16(acc[j]);
+    result.x[j] = TS_PPU_FLOAT2BF16(acc[j]);
   int dest = ByRow ? rank * packets + index
                    : (index / stripe * 8 + rank) * stripe + index % stripe;
 #pragma unroll
@@ -357,12 +358,12 @@ __global__ void pull_stripe(Peers<Four> partial, Peers<Four> out, int rank,
   for (int j = 0; j < 8; j++) {
 #pragma unroll
     for (int lane = 0; lane < 4; lane++)
-      acc[lane] += __bfloat162float(data[j].x[lane]);
+      acc[lane] += TS_PPU_BF162FLOAT(data[j].x[lane]);
   }
   Four result;
 #pragma unroll
   for (int lane = 0; lane < 4; lane++)
-    result.x[lane] = __float2bfloat16(acc[lane]);
+    result.x[lane] = TS_PPU_FLOAT2BF16(acc[lane]);
 
 #pragma unroll
   for (int j = 0; j < 8; j++)

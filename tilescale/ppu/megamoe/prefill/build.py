@@ -140,11 +140,15 @@ def write_host_gcc_shim(tmp_path: Path, shim_text: str) -> list[str]:
 
 
 def compile_module(cc, inc, code, flags):
-    flags = [*_FLAGS, f"-I{inc / 'actlize_v1.0.0'}", f"-I{inc}", *flags]
+    from ..._sdk_compat import API_BUILTIN_HEADER, INCLUDE_DIR
+
+    flags = [*_FLAGS, f"-I{inc / 'actlize_v1.0.0'}", f"-I{inc}", f"-I{INCLUDE_DIR}", *flags]
     shim = host_gcc_shim_text()
     from ...jit import fingerprint
 
-    digest = fingerprint(cc, flags, [inc / "deep_gemm" / name for name in _SDK_HEADERS], code.encode(), shim.encode())
+    digest = fingerprint(
+        cc, flags, [API_BUILTIN_HEADER, *(inc / "deep_gemm" / name for name in _SDK_HEADERS)], code.encode(), shim.encode()
+    )
     cache = Path(os.environ.get("TILELANG_CACHE_DIR", "~/.tilelang/cache")).expanduser()
     folder = cache / "megamoe" / digest[:24]
     folder.mkdir(parents=True, exist_ok=True)

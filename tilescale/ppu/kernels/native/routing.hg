@@ -1,4 +1,5 @@
 #include "peer.h"
+#include <api_builtin.h>
 #include <hggc_bf16.h>
 #include <hggc_fp8.h>
 
@@ -53,7 +54,7 @@ __global__ void send_rows(const BF *x, const int64_t *ids, uint8_t **data,
           if (j % 32 == 0)
             out[width + j / 32] = scales[i / 32];
         } else {
-          float value = __bfloat162float(x[i]);
+          float value = TS_PPU_BF162FLOAT(x[i]);
           float peak = fmaxf(1.e-30f, fabsf(value));
           for (int step = 16; step; step >>= 1)
             peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
@@ -82,7 +83,7 @@ __device__ __forceinline__ Output8 quantize8(Input8 input, int &exp) {
   float peak = 1.e-30f;
 #pragma unroll
   for (int i = 0; i < 8; ++i)
-    peak = fmaxf(peak, fabsf(__bfloat162float(input.v[i])));
+    peak = fmaxf(peak, fabsf(TS_PPU_BF162FLOAT(input.v[i])));
   peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
   peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
   exp = int(ceilf(log2f(peak * (1.f / 448.f))));
@@ -90,7 +91,7 @@ __device__ __forceinline__ Output8 quantize8(Input8 input, int &exp) {
   Output8 packet;
 #pragma unroll
   for (int i = 0; i < 8; ++i)
-    packet.v[i] = __hg_cvt_float_to_fp8(__bfloat162float(input.v[i]) / scale,
+    packet.v[i] = __hg_cvt_float_to_fp8(TS_PPU_BF162FLOAT(input.v[i]) / scale,
                                         __HG_SATFINITE, __HG_E4M3);
   return packet;
 }
@@ -187,8 +188,8 @@ __global__ void reorder(const uint8_t *data, const int *codes, BF *packed,
       for (int j = threadIdx.x; j < width; j += blockDim.x) {
         __hg_fp8_e4m3 v;
         v.__x = p[j];
-        dst[j] =
-            __float2bfloat16(float(v) * exp2f(float(p[width + j / 32]) - 127));
+        dst[j] = TS_PPU_FLOAT2BF16(float(v) *
+                                   exp2f(float(p[width + j / 32]) - 127));
       }
     } else {
       tilescale::copy_block(
@@ -238,10 +239,10 @@ __global__ void reduce_topk(BF **partials, const float *scores, BF *out,
     for (int k = row * top; k < (row + 1) * top; ++k) {
       float total = 0.f;
       for (int p = first; p < first + count; ++p)
-        total += __bfloat162float(partials[p][k * width + j]);
+        total += TS_PPU_BF162FLOAT(partials[p][k * width + j]);
       sum += scores[k] * total;
     }
-    out[blockIdx.x * width + j] = __float2bfloat16(sum);
+    out[blockIdx.x * width + j] = TS_PPU_FLOAT2BF16(sum);
   }
   time.finish();
 }
@@ -282,10 +283,10 @@ __global__ void gemv(const BF *x, const int64_t *ids, const BF *w, BF *out,
       other = a[n * k / 8 + j];
 #pragma unroll
     for (int lane = 0; lane < 8; ++lane) {
-      float v = __bfloat162float(input.v[lane]);
-      sum += v * __bfloat162float(weight.v[lane]);
+      float v = TS_PPU_BF162FLOAT(input.v[lane]);
+      sum += v * TS_PPU_BF162FLOAT(weight.v[lane]);
       if (Gate)
-        up += v * __bfloat162float(other.v[lane]);
+        up += v * TS_PPU_BF162FLOAT(other.v[lane]);
     }
   }
   for (int step = 16; step; step >>= 1) {
@@ -296,11 +297,11 @@ __global__ void gemv(const BF *x, const int64_t *ids, const BF *w, BF *out,
   if (threadIdx.x % 32 == 0) {
     // Match the BF16 projection boundary of the bmm reference.
     if (Gate) {
-      sum = __bfloat162float(__float2bfloat16(sum));
-      up = __bfloat162float(__float2bfloat16(up));
+      sum = TS_PPU_BF162FLOAT(TS_PPU_FLOAT2BF16(sum));
+      up = TS_PPU_BF162FLOAT(TS_PPU_FLOAT2BF16(up));
     }
     float value = Gate ? (sum / (1.f + expf(-sum))) * up : sum;
-    out[slot * n + row] = __float2bfloat16(value);
+    out[slot * n + row] = TS_PPU_FLOAT2BF16(value);
   }
 }
 
@@ -324,9 +325,9 @@ __global__ void decode_sum(BF **partial, const int64_t *ids,
       int64_t id = ids[slot];
       if (id >= 0 && id < int64_t(world) * experts)
         sum += scores[slot] *
-               __bfloat162float(partial[id / experts][slot * hidden + j]);
+               TS_PPU_BF162FLOAT(partial[id / experts][slot * hidden + j]);
     }
-    out[j] = __float2bfloat16(sum);
+    out[j] = TS_PPU_FLOAT2BF16(sum);
   }
 }
 
@@ -352,7 +353,7 @@ __global__ void encode_rows(const BF *x, const int *order, uint8_t *wire,
   }
   uint8_t *out = wire + row * (width + width / 32);
   for (int j = threadIdx.x; j < width; j += blockDim.x) {
-    float value = __bfloat162float(src[j]);
+    float value = TS_PPU_BF162FLOAT(src[j]);
     float peak = fmaxf(1.e-30f, fabsf(value));
     for (int step = 16; step; step >>= 1)
       peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
@@ -415,12 +416,12 @@ __global__ void weighted_rows(const uint8_t *wire, const int *order,
         v.__x = p[j];
         value = float(v) * exp2f(float(p[width + j / 32]) - 127);
       } else {
-        value = __bfloat162float(
+        value = TS_PPU_BF162FLOAT(
             reinterpret_cast<const BF *>(wire)[src * width + j]);
       }
       sum += scores[k] * value;
     }
-    out[row * width + j] = __float2bfloat16(sum);
+    out[row * width + j] = TS_PPU_FLOAT2BF16(sum);
   }
 }
 
@@ -448,7 +449,7 @@ __global__ void decode_vectors(const uint8_t *wire, const int *order,
     Input8 result;
 #pragma unroll
     for (int i = 0; i < 8; ++i)
-      result.v[i] = __float2bfloat16(sum[i]);
+      result.v[i] = TS_PPU_FLOAT2BF16(sum[i]);
     *reinterpret_cast<Input8 *>(out + row * width + j) = result;
   }
 }
