@@ -56,7 +56,7 @@ __global__ void combine_peer_decode(Args a) {
               reinterpret_cast<const float *>(buffer + 2 * RETURN_JOBS);
           sum += peer_load_float(src + token * H + col);
         }
-        a.out[t * H + col] = __float2bfloat16(sum);
+        a.out[t * H + col] = TS_PPU_FLOAT2BF16(sum);
       }
     }
     __syncthreads();
@@ -98,10 +98,10 @@ __device__ __forceinline__ void combine_return_tile(const Args &a,
     }
   }
   BF *dst = a.out + token * H + col;
-  const auto lo = __float2bfloat16(even), hi = __float2bfloat16(odd);
+  const auto lo = TS_PPU_FLOAT2BF16(even), hi = TS_PPU_FLOAT2BF16(odd);
   if (reinterpret_cast<uintptr_t>(dst) % alignof(U32) == 0) {
     *reinterpret_cast<U32 *>(dst) =
-        U32(__bfloat16_as_ushort(lo)) | (U32(__bfloat16_as_ushort(hi)) << 16);
+        U32(TS_PPU_BF16_AS_USHORT(lo)) | (U32(TS_PPU_BF16_AS_USHORT(hi)) << 16);
   } else {
     dst[0] = lo;
     dst[1] = hi;
@@ -137,17 +137,18 @@ __device__ __forceinline__ void combine_return_vector(const Args &a,
     U32 packed[Words];
 #pragma unroll
     for (int w = 0; w < Words; ++w) {
-      const auto lo = __float2bfloat16(even[w]), hi = __float2bfloat16(odd[w]);
-      packed[w] =
-          U32(__bfloat16_as_ushort(lo)) | (U32(__bfloat16_as_ushort(hi)) << 16);
+      const auto lo = TS_PPU_FLOAT2BF16(even[w]),
+                 hi = TS_PPU_FLOAT2BF16(odd[w]);
+      packed[w] = U32(TS_PPU_BF16_AS_USHORT(lo)) |
+                  (U32(TS_PPU_BF16_AS_USHORT(hi)) << 16);
     }
     *reinterpret_cast<uint4 *>(dst) = {packed[0], packed[1], packed[2],
                                        packed[3]};
   } else {
 #pragma unroll
     for (int w = 0; w < Words; ++w) {
-      dst[2 * w] = __float2bfloat16(even[w]);
-      dst[2 * w + 1] = __float2bfloat16(odd[w]);
+      dst[2 * w] = TS_PPU_FLOAT2BF16(even[w]);
+      dst[2 * w + 1] = TS_PPU_FLOAT2BF16(odd[w]);
     }
   }
 }

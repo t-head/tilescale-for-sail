@@ -41,13 +41,13 @@ __global__ void packet(const unsigned* a, unsigned* b, Peers<uint64_t> f,
         for (int p = 0; p < 8; p++) {
             unsigned bits = v[p * L + t % L];
             BF* h = (BF*)&bits;
-            x += __bfloat162float(h[0]);
-            y += __bfloat162float(h[1]);
+            x += TS_PPU_BF162FLOAT(h[0]);
+            y += TS_PPU_BF162FLOAT(h[1]);
         }
         unsigned result;
         BF* dst = (BF*)&result;
-        dst[0] = __float2bfloat16(x);
-        dst[1] = __float2bfloat16(y);
+        dst[0] = TS_PPU_FLOAT2BF16(x);
+        dst[1] = TS_PPU_FLOAT2BF16(y);
         if (peer != r) {
             // The second exchange has independent generation slots.
             off += 16 * n;
@@ -67,12 +67,12 @@ __global__ void packet(const unsigned* a, unsigned* b, Peers<uint64_t> f,
         for (int p = 0; p < 8; p++) {
             unsigned bits = v[p * L + t];
             BF* h = (BF*)&bits;
-            x += __bfloat162float(h[0]);
-            y += __bfloat162float(h[1]);
+            x += TS_PPU_BF162FLOAT(h[0]);
+            y += TS_PPU_BF162FLOAT(h[1]);
         }
         BF* dst = (BF*)(b + i);
-        dst[0] = __float2bfloat16(x);
-        dst[1] = __float2bfloat16(y);
+        dst[0] = TS_PPU_FLOAT2BF16(x);
+        dst[1] = TS_PPU_FLOAT2BF16(y);
     }
 }
 

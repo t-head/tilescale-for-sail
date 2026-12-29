@@ -9,6 +9,7 @@ import tempfile
 
 import torch
 
+from ..._sdk_compat import API_BUILTIN_HEADER, INCLUDE_DIR
 from ...jit import fingerprint
 from ...runtime.group import agree
 
@@ -19,8 +20,19 @@ def build_library(filename, *headers):
     source = Path(__file__).with_name(filename)
     root = Path(os.getenv("PPU_SDK", "/usr/local/PPU_SDK"))
     compiler = root / "bin/hgcc"
-    flags = ["-x", "hg", "-arch=ppu_15", "-shared", "-Xcompiler=-fPIC", "-std=c++17", "-O3", f"-L{root}/lib", "-lhggc"]
-    key = fingerprint(compiler, flags, [source, *(source.with_name(h) for h in headers)])
+    flags = [
+        "-x",
+        "hg",
+        "-arch=ppu_15",
+        "-shared",
+        "-Xcompiler=-fPIC",
+        "-std=c++17",
+        "-O3",
+        f"-I{INCLUDE_DIR}",
+        f"-L{root}/lib",
+        "-lhggc",
+    ]
+    key = fingerprint(compiler, flags, [source, API_BUILTIN_HEADER, *(source.with_name(h) for h in headers)])
     cache = Path(os.getenv("TILELANG_CACHE_DIR", "~/.tilelang/cache")).expanduser() / "tilescale" / key
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / "stream.so"

@@ -1,6 +1,7 @@
 #define DG_MEGAMOE_OWNER_MODE W4_DOWN
 #define DG_MEGAMOE_OWNER_READER_OPT W4_DOWN
 #define DG_MEGAMOE_SPLIT_SYNC W4_SPLIT_COMBINE
+#include <api_builtin.h>
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
 #include <array>
 
@@ -43,14 +44,14 @@ __device__ __forceinline__ void moe_reduce_token_pipe(
             const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
             #pragma unroll
             for (int lane = 0; lane < kVector; ++lane) {
-                accumulator[lane] += __bfloat162float(values[lane]) * weights[index];
+                accumulator[lane] += TS_PPU_BF162FLOAT(values[lane]) * weights[index];
             }
         }
         int4 packed_output;
         auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed_output);
         #pragma unroll
         for (int pair = 0; pair < kVector / 2; ++pair) {
-            pairs[pair] = __floats2bfloat162_rn(
+            pairs[pair] = TS_PPU_FLOATS2BF162_RN(
                 accumulator[2 * pair], accumulator[2 * pair + 1]);
         }
         dg::tix::store_bf16x8<kOutputAligned>(

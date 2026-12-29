@@ -74,7 +74,7 @@ def _library(config, schedule):
     sdk = Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK"))
     compiler = sdk / "bin/hgcc"
     headers = sorted(source.parent.glob("*.h")) + [
-        source.parent.parent / "include" / name for name in ("ppu_cg_helpers.h", "ppu_mxfp4_helpers.h")
+        source.parent.parent / "include" / name for name in ("api_builtin.h", "ppu_cg_helpers.h", "ppu_mxfp4_helpers.h")
     ]
     from ..jit import fingerprint
 

@@ -8,9 +8,9 @@ __device__ __forceinline__ void encode_packet(Args a, int part, U32 *dst) {
     if (token < a.tokens) {
         for (int g = shard * (H / 32 / Shards) + threadIdx.x / 32;
              g < (shard + 1) * (H / 32 / Shards); g += blockDim.x / 32) {
-            float v = __bfloat162float(a.x[token * H + g * 32 + lane]);
-            BF scaled = __hmul(__float2bfloat16(__uint_as_float(warp_max(v))), __float2bfloat16(1.0f/6.0f));
-            unsigned ex = (__bfloat16_as_ushort(scaled) + 127u) >> 7;
+            float v = TS_PPU_BF162FLOAT(a.x[token * H + g * 32 + lane]);
+            BF scaled = __hmul(TS_PPU_FLOAT2BF16(__uint_as_float(warp_max(v))), TS_PPU_FLOAT2BF16(1.0f/6.0f));
+            unsigned ex = (TS_PPU_BF16_AS_USHORT(scaled) + 127u) >> 7;
             quant_group(v, ex, reinterpret_cast<uint8_t*>(dst) + g * 16);
             if (!lane) reinterpret_cast<uint8_t*>(dst + PACKED)[g] = ex;
         }
@@ -66,8 +66,8 @@ __global__ void prepare_vector_packet(Args a) {
             #pragma unroll
             for (int delta = Lanes / 2; delta; delta /= 2)
                 largest = max(largest, __shfl_xor_sync(0xffffffff, largest, delta));
-            const BF scale_bf = __hmul(__float2bfloat16(__uint_as_float(largest << 16)), __float2bfloat16(1.f / 6.f));
-            const unsigned exponent = (__bfloat16_as_ushort(scale_bf) + 127u) >> 7;
+            const BF scale_bf = __hmul(TS_PPU_FLOAT2BF16(__uint_as_float(largest << 16)), TS_PPU_FLOAT2BF16(1.f / 6.f));
+            const unsigned exponent = (TS_PPU_BF16_AS_USHORT(scale_bf) + 127u) >> 7;
             const float scale = __uint_as_float((254u - exponent) << 23);
             uint8_t bytes[Values / 2];
             #pragma unroll
@@ -316,15 +316,15 @@ __device__ __forceinline__ void combine_return_slabs(Args a, const uint64_t *loc
             U32 packed[4];
             #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                packed[w] = U32(__bfloat16_as_ushort(__float2bfloat16(lo[w]))) |
-                            (U32(__bfloat16_as_ushort(__float2bfloat16(hi[w]))) << 16);
+                packed[w] = U32(TS_PPU_BF16_AS_USHORT(TS_PPU_FLOAT2BF16(lo[w]))) |
+                            (U32(TS_PPU_BF16_AS_USHORT(TS_PPU_FLOAT2BF16(hi[w]))) << 16);
             }
             *reinterpret_cast<uint4 *>(dst) = {packed[0], packed[1], packed[2], packed[3]};
         } else {
             #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                dst[2 * w] = __float2bfloat16(lo[w]);
-                dst[2 * w + 1] = __float2bfloat16(hi[w]);
+                dst[2 * w] = TS_PPU_FLOAT2BF16(lo[w]);
+                dst[2 * w + 1] = TS_PPU_FLOAT2BF16(hi[w]);
             }
         }
     }
@@ -606,8 +606,8 @@ __device__ __forceinline__ void load_fp4_swizzled(const U32 *src, U32 (&fragment
 }
 
 __device__ __forceinline__ U32 round_bf16_pair(float lo, float hi) {
-    return U32(__bfloat16_as_ushort(__float2bfloat16(lo))) |
-           (U32(__bfloat16_as_ushort(__float2bfloat16(hi))) << 16);
+    return U32(TS_PPU_BF16_AS_USHORT(TS_PPU_FLOAT2BF16(lo))) |
+           (U32(TS_PPU_BF16_AS_USHORT(TS_PPU_FLOAT2BF16(hi))) << 16);
 }
 
 template <int P, int Atom>

@@ -51,7 +51,7 @@ template <bool DOWN> __global__ void project(Args a) {
         int pos = (row + p) * N + col + lane % 4 * 4 + j;
         float v = acc[j % 2 * 4 + j / 2 + 2 * p];
         if (DOWN)
-          a.fc2[pos] = __float2bfloat16(v);
+          a.fc2[pos] = TS_PPU_FLOAT2BF16(v);
         else
           a.fc1[pos] = v;
       }

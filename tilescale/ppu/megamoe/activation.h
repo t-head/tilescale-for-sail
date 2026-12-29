@@ -24,7 +24,7 @@ __device__ __forceinline__ float token_partial(const Args &a, int token,
   for (int j = 0; j < TOP; ++j) {
     int row = a.row_slot[token * TOP + j];
     if (row >= 0) {
-      sum += __bfloat162float(a.fc2[row * H + col]) *
+      sum += TS_PPU_BF162FLOAT(a.fc2[row * H + col]) *
              __uint_as_float(a.recv[token * STRIDE + META + TOP + j]);
     }
   }

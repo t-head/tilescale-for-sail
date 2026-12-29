@@ -1,5 +1,6 @@
 #include <hggc_runtime.h>
 
+#include <api_builtin.h>
 #include <deep_gemm/impls/mega_moe_pre_dispatch.cuh>
 
 #include <array>
@@ -50,12 +51,12 @@ __device__ __forceinline__ void quantize(const BF *x, uint8_t *data,
   dg::calculate_mxfp4_scales_bf16(maxval, multiplier, exponent);
   if (tid % (32 / Width) == 0)
     scales[tid * Width / 32] = exponent;
-  BF2 factor = __halves2bfloat162(multiplier, multiplier);
+  BF2 factor = TS_PPU_HALVES2BF162(multiplier, multiplier);
   using Packed = std::conditional_t<Width == 16, int2, int>;
   Packed packed;
 #pragma unroll
   for (int j = 0; j < Width / 2; ++j) {
-    auto f = __bfloat1622float2(__hmul2(val[j], factor));
+    auto f = TS_PPU_BF1622FLOAT2(__hmul2(val[j], factor));
     reinterpret_cast<uint8_t *>(&packed)[j] = dg::cvt_f32x2_to_fp4x2(f.y, f.x);
   }
   reinterpret_cast<Packed *>(data)[tid] = packed;

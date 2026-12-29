@@ -1,8 +1,11 @@
 """Warp primitives for DS-V4.1 MXFP4 packets, fused FC1 quantization and BF16 return."""
 
-MXFP4_SOURCE = r"""
-#include <hggc_bf16.h>
+from .._sdk_compat import api_builtin_source
 
+MXFP4_SOURCE = (
+    "\n#include <hggc_bf16.h>\n"
+    + api_builtin_source()
+    + r"""
 static __device__ __forceinline__ uint8_t ts_pair(float lo, float hi) {
     uint8_t bits;
     asm volatile("ppu.cvt.rtte.satfinite.e2m1x2.f32 %0, %1, %2;\n"
@@ -24,20 +27,20 @@ static __device__ __forceinline__ void ts_pack_input(const void *x, uint64_t row
         data[0] = static_cast<const uint4*>(x)[2 * chunk];
         data[1] = static_cast<const uint4*>(x)[2 * chunk + 1];
         auto v = reinterpret_cast<const __ppu_bfloat162*>(data);
-        __ppu_bfloat162 peak = __float2bfloat162_rn(0.f);
+        __ppu_bfloat162 peak = TS_PPU_FLOAT2BF162_RN(0.f);
         #pragma unroll
         for (int j = 0; j < 8; ++j) peak = __hmax2(peak, __habs2(v[j]));
         __ppu_bfloat16 m = __hmax(peak.x, peak.y);
         m = __hmax(m, __shfl_xor_sync(0xffffffffu, m, 1, 2));
-        __ppu_bfloat16 scaled = __hmul(m, __float2bfloat16(1.f / 6.f));
+        __ppu_bfloat16 scaled = __hmul(m, TS_PPU_FLOAT2BF16(1.f / 6.f));
         unsigned e = (*reinterpret_cast<uint16_t*>(&scaled) + 127u) >> 7;
         if (!(lane & 1)) reinterpret_cast<uint8_t*>(row + 2560)[chunk / 2] = e;
-        __ppu_bfloat162 inv = __float2bfloat162_rn(__uint_as_float((254u - e) << 23));
+        __ppu_bfloat162 inv = TS_PPU_FLOAT2BF162_RN(__uint_as_float((254u - e) << 23));
         uint64_t packed = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             __ppu_bfloat162 p = __hmul2(v[j], inv);
-            packed |= uint64_t(ts_pair(__bfloat162float(p.x), __bfloat162float(p.y))) << (8*j);
+            packed |= uint64_t(ts_pair(TS_PPU_BF162FLOAT(p.x), TS_PPU_BF162FLOAT(p.y))) << (8*j);
         }
         reinterpret_cast<uint64_t*>(row)[chunk] = packed;
     }
@@ -147,6 +150,7 @@ static __device__ __forceinline__ void ts_flush_512(const void *sm, uint64_t tag
     ppu_st_bulk_smem_to_peer_512b((tag & ~1ull) + off, tag & 1, sm);
 }
 """
+)
 
 MXFP4_STAGE = r"""
 #include <tl_templates/ppu/copy.h>
