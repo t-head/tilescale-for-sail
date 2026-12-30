@@ -1,0 +1,19 @@
+// One translation unit per rank count and token bucket.
+// Headers depend on the preceding definitions, just as in staged.hg.
+// clang-format off
+#include "../../shape.h"
+#include "arguments.h"
+#include "peers.h"
+#include "pipeline.h"
+#include "plan.h"
+#include "prefetch.h"
+#include "epilogue.h"
+#include "handoff.h"
+#include "project.h"
+#include "wide_gemm1.h"
+#include "route.h"
+#include "dispatch.h"
+#include "schedule.h"
+#include "staged.h"
+#include "launch.h"
+// clang-format on
