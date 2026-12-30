@@ -54,7 +54,11 @@ def projection(t, n, k, pitch, first, mask, trace):
     prepare_driver()
     tag = f"// block shared mask {mask}\n" + (RECORD if trace else "")
 
-    @tilelang.jit(target={"kind": "ppu", "arch": "ppu_15"}, execution_backend="hgrtc")
+    # Keep the per-K128 scaled dot products, but move the two FP8 tiles
+    # with the AIU instead of per-thread copies in the decode bucket.
+    passes = {"tl.disable_aiu_lower": False, "tl.disable_warp_specialized": True} if t == 160 and mask else {}
+
+    @tilelang.jit(target={"kind": "ppu", "arch": "ppu_15"}, execution_backend="hgrtc", pass_configs=passes)
     def build():
         @T.prim_func
         def project_block_fp8(
@@ -122,10 +126,16 @@ class BlockFP8:
         mask = masks(self.ces)[1] if flash_hardware_bucket(t, self.capacity) else 0
         parent = torch.cuda.current_stream()
         stream = next(s for s in self.streams if s.cuda_stream != parent.cuda_stream)
+        # Fork only after the shared input is ready. During graph replay
+        # dispatch can otherwise delay this quantization and the first GEMM.
+        prepare_on_parent = t == 160 and mask != 0
+        if prepare_on_parent:
+            quant[(triton.cdiv(t, 4), self.h // 128)](x, self.values, self.scales, t, self.h, False, self.pitch, 4, num_warps=1)
         stream.wait_stream(parent)
         with torch.cuda.stream(stream):
             for act, src, w, dst, k, n in ((False, x, w1, self.hidden, self.h, 2 * self.i), (True, self.hidden, w2, y, self.i, self.h)):
-                quant[(triton.cdiv(t, 4), k // 128)](src, self.values, self.scales, t, k, act, self.pitch, 4, num_warps=1)
+                if not prepare_on_parent or act:
+                    quant[(triton.cdiv(t, 4), k // 128)](src, self.values, self.scales, t, k, act, self.pitch, 4, num_warps=1)
                 op = projection(t, n, k, self.pitch, not act, mask, self.trace)
                 op.adapter._wrap_forward_from_prebuild_lib(
                     self.values[: t * k].view(t, k),
