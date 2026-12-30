@@ -32,8 +32,18 @@ static __device__ __forceinline__ int sp_role(int* roles, int* scratch, int budg
 }
 """
 
+RECORD = r"""
+static __device__ __forceinline__ void sp_record(int* bitmap, int role) {
+    unsigned unit;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(unit));
+    if (threadIdx.x == 0 && unit < 128)
+        atomicOr(reinterpret_cast<unsigned*>(bitmap) + role * 4 + unit / 32, 1u << (unit & 31));
+}
+"""
+
 SP_HELPERS = (
     SP_ROLES
+    + RECORD
     + r"""
 static __device__ __forceinline__ int sp_next(int* cursor, int* slot) {
     __syncthreads();
@@ -45,12 +55,6 @@ static __device__ __forceinline__ int sp_next(int* cursor, int* slot) {
 static __device__ __forceinline__ int sp_find_source(int pos, int end) {
     return __popc(__ballot_sync(0xffffffffu, pos >= end) & 65535u);
 }
-static __device__ __forceinline__ void sp_record(int* bitmap, int role) {
-    unsigned unit;
-    asm volatile("mov.u32 %0, %%smid;" : "=r"(unit));
-    if (threadIdx.x == 0 && unit < 128)
-        atomicOr(reinterpret_cast<unsigned*>(bitmap) + role * 4 + unit / 32, 1u << (unit & 31));
-}
 
 // Descriptor bits 0:3 are the original slot, 4:12 the source token.
 static __device__ __forceinline__ void sp_transfer(
@@ -58,38 +62,46 @@ static __device__ __forceinline__ void sp_transfer(
         uint16_t* sf, int stride, int* stats, uint64_t* tags, uint64_t peer) {
     int lane = threadIdx.x & 31;
     local = __ppu_read_firstlane(unsigned(local));
-    // The public region contains a dense [T,2560] payload followed by
-    // [T,160] scales. The last scale row is followed by reserved storage.
+    // Public views have a fixed 512-row data pitch and dense K32 scales.
     uint64_t base=peer+SP_INPUT_BYTES, t=(desc>>4)&511;
-    uint64_t packet=base+t*2560, sf_base=base+512*2560+t*160;
+    uint64_t packet=base+t*(SP_H/2), sf_base=base+512*(SP_H/2)+t*(SP_H/32);
     auto ptr = reinterpret_cast<const int4*>(sf_base);
     uint2 scales = local ? __ppu_global_ldcg_bulk_b32x2(ptr) : __ppu_remote_load_bulk_b32x2(ptr);
     uint32_t lo = scales.x, hi = scales.y;
-    uint4 payload[5];
+    // Each activation consists of five equal K ranges. Each warp
+    // moves one 256-byte or 512-byte vector per range.
+    constexpr int bytes = SP_H / 10;
+    static_assert(bytes == 256 || bytes == 512);
+    uint2 narrow[5];
+    uint4 wide[5];
 #pragma unroll
-    for (int i=0; i<5; ++i) {
-        auto ptr = reinterpret_cast<const int4*>(packet) + i * 32 + lane;
-        payload[i] = local ? __ppu_global_ldcg_bulk_b32x4(ptr) : __ppu_remote_load_bulk_b32x4(ptr);
+    for (int k=0; k<5; ++k) {
+        auto src = reinterpret_cast<const int4*>(packet) + k*(bytes/16) + lane;
+        if constexpr (bytes == 256)
+            narrow[k] = local ? __ppu_global_ldcg_bulk_b32x2(src) : __ppu_remote_load_bulk_b32x2(src);
+        else
+            wide[k] = local ? __ppu_global_ldcg_bulk_b32x4(src) : __ppu_remote_load_bulk_b32x4(src);
     }
     if (SP_TRACE && !lane) atomicAdd(stats,1);
     dest = __ppu_read_firstlane(unsigned(dest));
     if (!lane) {
-        auto tag = peer + uint64_t(((desc >> 4) & 511) * 6 + (desc & 15)) * 10240 + local;
+        auto tag = peer + uint64_t(((desc >> 4) & 511) * SP_TOP + (desc & 15)) * (2*SP_H) + local;
         ppu_stbl_u32(uint64_t(tags+dest), unsigned(tag));
         ppu_stbl_u32(uint64_t(tags+dest)+4, unsigned(tag >> 32));
     }
-    // The K128 pipeline groups each 512-byte slice across rows. Both
-    // producer and consumer use the same local layout. Peer ABI is unchanged.
-    constexpr int pitch = 512;
-    auto out = reinterpret_cast<int4*>(a + dest * pitch);
-    int step = 32 * stride;
+    auto out = reinterpret_cast<int4*>(a + dest*bytes) + lane;
 #pragma unroll
-    for (int k=0; k<5; ++k)
-        __ppu_global_stbl_bulk_b32x4(out+lane+step*k,payload[k]);
-    int offset = (dest & -16)*80+(dest & 15);
-    sf[offset+(2*lane)*16]=uint16_t(lo);
-    sf[offset+(2*lane+1)*16]=uint16_t(lo>>16);
-    if (lane<8) {
+    for (int k=0; k<5; ++k) {
+        auto dst = out + k*stride*(bytes/16);
+        if constexpr (bytes == 256) __ppu_global_stbl_bulk_b32x2(dst,narrow[k]);
+        else __ppu_global_stbl_bulk_b32x4(dst,wide[k]);
+    }
+    int offset = (dest & -16)*(SP_H/64)+(dest & 15);
+    if (lane<SP_H/128) {
+        sf[offset+(2*lane)*16]=uint16_t(lo);
+        sf[offset+(2*lane+1)*16]=uint16_t(lo>>16);
+    }
+    if (lane<SP_H/128-32) {
         sf[offset+(64+2*lane)*16]=uint16_t(hi);
         sf[offset+(65+2*lane)*16]=uint16_t(hi>>16);
     }
@@ -100,13 +112,14 @@ static __device__ __forceinline__ void sp_transfer(
 )
 
 
-def make_gather(assist=False, primary=0, phase=0):
+def make_gather(geometry, assist=False, primary=0, phase=0):
     """Publish a four-row credit per ticket. Primary CTAs own the first
     two rounds. The communication grid drains the remaining tickets.
     """
-    _, route, _, _, _, _, stride, _ = d.window_layout(d.DSV41)
-    pitch = d.route_pitch(d.DSV41)
-    rows = d.DSV41.max_rows
+    _, route, _, _, _, _, stride, _ = d.window_layout(geometry)
+    pitch = d.route_pitch(geometry)
+    rows = geometry.max_rows
+    input_offset = geometry.input_offset
 
     @T.macro
     def gather(a, sa, tags, queue, bases, prefix, peers, state, rank, nt, slot, scratch):
@@ -154,7 +167,7 @@ def make_gather(assist=False, primary=0, phase=0):
             T.sync_threads()
             live = T.min(4, encoded - (ticket % 16) * 4)
             if tx == 0 and live > 0:
-                T.call_extern("void", "ppu_gpu_st_rel_i32", T.access_ptr(state[d.SP_INPUT + ticket], "w"), state[1])
+                T.call_extern("void", "ppu_gpu_st_rel_i32", T.access_ptr(state[input_offset + ticket], "w"), state[1])
             if assist:
                 ticket = nt * 16
             else:
@@ -179,9 +192,9 @@ static __device__ __forceinline__ int sp_prepare(
         int stripe=j*4+warpid;
         int t=stripe/5;
         if (stripe<end) {
-            uint64_t values=public_base+2560ull*t;
-            uint64_t sf=public_base+512*2560+160ull*t;
-            if (x) ts_pack_input<5,10>((const char*)x+t*10240,values,stripe%5,sf);
+            uint64_t values=public_base+(SP_H/2ull)*t;
+            uint64_t sf=public_base+512*(SP_H/2)+(SP_H/32ull)*t;
+            if (x) ts_pack_input<5,SP_H/512>((const char*)x+t*(2*SP_H),values,stripe%5,sf);
         }
         credit+=min(end-j*4,4);
     }

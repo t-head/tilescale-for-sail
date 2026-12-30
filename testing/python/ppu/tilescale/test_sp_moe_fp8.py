@@ -12,6 +12,19 @@ class TestPackets(unittest.TestCase):
         self.one = (torch.zeros((1, 256, 512), dtype=torch.uint8), torch.full((1, 256, 32), 120, dtype=torch.uint8))
         self.two = (torch.zeros((1, 1024, 64), dtype=torch.uint8), torch.full((1, 1024, 4), 120, dtype=torch.uint8))
 
+    def test_interleaved_shards(self):
+        from tilescale.ppu.sp_moe.packing import interleave_plan
+
+        ep, local = 16, 40
+        plans = [interleave_plan(ep, r, local) for r in range(ep)]
+        for dst, (_, _, recv) in enumerate(plans):
+            ids = []
+            for src, (order, send, _) in enumerate(plans):
+                self.assertEqual(send[dst], recv[src])
+                start = sum(send[:dst])
+                ids.extend(src * local + i for i in order[start : start + send[dst]])
+            self.assertEqual(ids, list(range(dst, ep * local, ep)))
+
     def test_per_projection(self):
         for small in (self.one, self.two):
             self.one[1].fill_(120)

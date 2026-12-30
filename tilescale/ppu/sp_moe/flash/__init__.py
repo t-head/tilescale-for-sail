@@ -94,18 +94,19 @@ def compact_matrix(w, sf):
 class FlashExperts:
     """Own the fixed-address workspace used by all Flash row buckets."""
 
-    def __init__(self, shape, rank, window, public_ports, trace):
-        h, i, local, top = shape.hidden, shape.intermediate, shape.local_experts, shape.topk
+    def __init__(self, geometry, rank, window, public_ports, trace):
+        self.geometry = geometry
+        h, i, local, top = geometry.hidden, geometry.intermediate, geometry.local, geometry.topk
         self.ipc = window
-        _, _, _, _, off, _, stride, _ = d.window_layout(d.DSV41)
+        _, _, _, _, off, _, stride, _ = d.window_layout(geometry)
         peers = window.peers
 
         def buf(*shape, dt=torch.int32):
             return torch.zeros(shape, dtype=dt, device="cuda")
 
-        rows = d.DSV41.max_rows
+        rows = geometry.max_rows
         lw = buf(d.MAX_TOKENS, top, dt=torch.float32)
-        state = self.state = buf(d.ST_TOTAL + d.SP_WORDS)
+        state = self.state = buf(geometry.state_words)
         state[24:30].view(torch.int64).copy_(torch.tensor(public_ports[:3], dtype=torch.int64, device="cuda"))
         worker = self.hardware_stream = torch.cuda.Stream()
         queue = self.sp_queue = buf(rows // 64, 3)
@@ -133,9 +134,12 @@ class FlashExperts:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("Warm up the Flash schedule before capture")
                 if hw:
-                    kernels[key] = HardwareFlow(trace, plan.comm_ces, worker, blocks)
+                    kernels[key] = HardwareFlow(geometry, compact, trace, plan, worker, blocks)
                 else:
-                    kernels[key] = (d.build_dispatch(), pipeline.build_pipe(compact=compact, grid=plan.blocks))
+                    kernels[key] = (
+                        d.build_dispatch(geometry=geometry),
+                        pipeline.build_pipe(geometry=geometry, compact=compact, grid=plan.blocks),
+                    )
             flow = kernels[key]
             if not t:
                 x, ids, score = empty_x, empty_idx, empty_w

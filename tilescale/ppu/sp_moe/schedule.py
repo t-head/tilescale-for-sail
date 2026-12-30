@@ -46,6 +46,10 @@ class Shape:
         return (self.ep, self.experts, self.topk, self.hidden, self.intermediate) == (16, 384, 6, 5120, 2304) and self.capacity <= 512
 
     @property
+    def situ(self):
+        return (self.ep, self.experts, self.topk, self.hidden, self.intermediate) == (16, 640, 10, 2560, 2560) and self.capacity <= 512
+
+    @property
     def local_experts(self):
         return self.experts // self.ep
 
@@ -84,13 +88,21 @@ def flash_hardware_bucket(tokens, capacity):
     return 64 <= tokens < 192 and (tokens == capacity or tokens == 160)
 
 
-def select_schedule(shape, tokens, *, compact=(True, True), activation_clamp=10.0, comm_ces=None, shared=False):
+def select_schedule(shape, tokens, *, compact=(True, True), activation_clamp=10.0, comm_ces=None, shared=False, activation="swiglu"):
     """Select locally from static graph arguments. Peers can have different T."""
     if comm_ces is not None and (type(comm_ces) is not int or not 1 <= comm_ces <= 9):
         raise ValueError("Expected 1..9 communication CEs")
     if type(tokens) is not int or not 0 <= tokens <= shape.capacity:
         raise ValueError("Token count exceeds workspace")
     limit = check_clamp(activation_clamp)
+    if activation == "situ":
+        if not shape.situ or limit is not None:
+            raise ValueError("SiTU 4/25 requires EP16 H=I=2560 E640 Top10, capacity <= 512 and no clamp")
+        if flash_hardware_bucket(tokens, shape.capacity):
+            return Schedule("flash_hw", 64, 0, 156, 20, comm_ces or 1)
+        return Schedule("flash_wave", 64, 0, 117, 12)
+    if activation != "swiglu":
+        raise ValueError("Unsupported activation")
     if shape.flash and limit == 10.0:
         if flash_hardware_bucket(tokens, shape.capacity) and all(compact):
             lead = FLASH_SHARED_FC2_LEAD if shared and tokens == 160 and (comm_ces or 1) <= 4 else 22

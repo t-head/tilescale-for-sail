@@ -45,7 +45,14 @@ static __device__ __forceinline__ void wavefront(
     // Only jobs in the FC1 prologue can be reserved. Backfill CTAs
     // and later iterations claim tickets strictly after the reserved prefix.
     int fixed = min(p2, TS_RESERVED);
+#ifdef SP_DYNAMIC
+    // Only a resident producer can own a prediction. Pending CTAs cannot
+    // hold the dispatch grid or an FC2 consumer behind a reserved prefix.
+    int initial = TS_PRIMARY ? *ticket : -1;
+    const int predicted = initial;
+#else
     int initial = TS_PRIMARY && int(blockIdx.x) < fixed ? int(blockIdx.x) : -1;
+#endif
     for (;;) {
         if (!threadIdx.x)
             *ticket = initial >= 0 ? initial : fixed + ppu_gpu_add_rlx_i32(cursor, 1);
@@ -71,7 +78,11 @@ static __device__ __forceinline__ void wavefront(
             int b = stripe;
             // Skipped experts and multi-tile experts shift the mapping.
             // Re-read all packets on a mismatch; no routing assumptions.
+#ifdef SP_DYNAMIC
+            int cached = job == predicted && job < p2 && job < TS_PRIMED && e == tile ? 3 : 0;
+#else
             int cached = job < fixed && e == tile ? 3 : 0;
+#endif
             ts_mx_pipe<TS_STAGES, 2 * TS_INTERMEDIATE, TS_HIDDEN>(sm, a, w1, sa, s1, m, e, b * 256, row,
                                       mid + row * (TS_INTERMEDIATE / 2) + b * 64,
                        ms + b * 2 * m + row, v, cached);
@@ -91,8 +102,7 @@ static __device__ __forceinline__ void wavefront(
 
 
 @lru_cache(maxsize=5)
-def build_pipe(*, compact, grid=153, trace=False, hw=0, comm=False, ces=0, shared_blocks=0):
-    geometry = d.DSV41
+def build_pipe(*, geometry, compact, grid=153, trace=False, hw=0, comm=False, ces=0, shared_blocks=0):
     h, i, local = geometry.hidden, geometry.intermediate, geometry.local
     cut = 64
     stages, threads = 3, 128
@@ -100,7 +110,7 @@ def build_pipe(*, compact, grid=153, trace=False, hw=0, comm=False, ces=0, share
     if hw:
         # The three-CU engine is part of the communication mask.
         extra = 4 * (4 * ces - 1)
-        primary = 4 * (40 - 4 * ces)
+        primary = grid - extra
         total_grid = primary + extra
         grid = extra if comm else primary
     # Compact slot: 4096 B A + 16384 B B + 256 B B scales + up to
@@ -114,16 +124,20 @@ def build_pipe(*, compact, grid=153, trace=False, hw=0, comm=False, ces=0, share
     s1_width, s2_width = (2 * i // 128, h // 128) if compact else (2 * i, h)
     w1_bytes = h // 2 + (h // 128 if compact else 0)
     w2_bytes = i // 2 + (i // 128 if compact else 0)
-    reserved = primary if hw and not shared_blocks else 0
+    dynamic = bool(hw and geometry.situ)
+    reserved = primary if hw and not shared_blocks and not dynamic else 0
     inline_shared = bool(hw and not comm and shared_blocks)
     stage_weights = bool(hw and not comm and not inline_shared)
-    source = INTRINSICS + PROJECTIONS + PIPE
+    source = INTRINSICS + ("\n#define SP_SITU 1\n" if geometry.situ else "") + PROJECTIONS + PIPE
+    if dynamic:
+        source = "#define SP_DYNAMIC 1\n" + source
     source += f"\n// mask {hw}\n"
     for k, v in [
         ("TS_RESERVED", reserved),
         ("TS_PRIMARY", int(stage_weights)),
+        ("TS_PRIMED", primary if hw else 0),
         ("TS_FC1_OFF", d.SP_FC1 - d.ST_TOTAL),
-        ("TS_INPUT_OFF", d.SP_INPUT - d.ST_TOTAL),
+        ("TS_INPUT_OFF", geometry.input_offset - d.ST_TOTAL),
         ("TS_COMPACT", int(compact)),
         ("TS_SPLIT", 1),
         ("TS_STAGES", stages),
@@ -138,20 +152,21 @@ def build_pipe(*, compact, grid=153, trace=False, hw=0, comm=False, ces=0, share
         ("OUT_OFF", out),
     ]:
         source = source.replace(k, str(v))
-    length = d.ST_TOTAL + d.SP_WORDS
+    length = geometry.state_words
     received_off = d.ST_TOTAL
     from .exchange import SP_HELPERS, make_gather
 
-    gather = make_gather(False, reserved)
-    help_first = make_gather(True, reserved, 0)
-    help_second = make_gather(True, reserved, 1)
-    public_offset = d.window_layout(d.DSV41)[-1] + 4096
+    gather = make_gather(geometry, False, reserved)
+    help_first = make_gather(geometry, True, reserved, 0)
+    help_second = make_gather(geometry, True, reserved, 1)
+    public_offset = d.window_layout(geometry)[-1] + 4096
     source += SP_HELPERS.replace("SP_INPUT_BYTES", str(public_offset)).replace("SP_TRACE", str(int(trace)))
-    if stage_weights:
+    if stage_weights and not dynamic:
         from .device import PACK_INPUT
         from .exchange import EARLY_PACK
 
         source += PACK_INPUT.replace("ts_pair(", "ts_input_pair(") + EARLY_PACK
+    source = source.replace("SP_H", str(h)).replace("SP_TOP", str(geometry.topk))
     counter = d.C_N_BIG
     if inline_shared:
         from ..partition import shared_source
@@ -216,8 +231,16 @@ def build_pipe(*, compact, grid=153, trace=False, hw=0, comm=False, ces=0, share
                 ticket = T.view(sm, ((words + 1) * 32,), "int32")
                 nt = T.alloc_var("int32", init=0)
                 if stage_weights:
-                    T.call_extern("void", "prestage_weights", T.access_ptr(sm[0, 0], "w"), T.access_ptr(w1[0, 0], "r"), _bx)
-                if hw and not comm and not inline_shared:
+                    if dynamic:
+                        first = T.call_extern(
+                            "int32", "sp_next", T.access_ptr(state[base + d.C_PROJECT_ROW], "rw"), T.access_ptr(ticket[words * 32], "rw")
+                        )
+                        T.call_extern(
+                            "void", "prestage_weights", T.access_ptr(sm[0, 0], "w"), T.access_ptr(w1[0, 0], "r"), T.min(first, grid - 1)
+                        )
+                    else:
+                        T.call_extern("void", "prestage_weights", T.access_ptr(sm[0, 0], "w"), T.access_ptr(w1[0, 0], "r"), _bx)
+                if stage_weights and not dynamic:
                     mine = T.call_extern("uint64", "ppu_load_peer_addr", T.access_ptr(peers[0], "r"), rank)
                     nt = T.call_extern(
                         "int32",
@@ -234,7 +257,15 @@ def build_pipe(*, compact, grid=153, trace=False, hw=0, comm=False, ces=0, share
                 if hw:
                     if trace:
                         T.call_extern("void", "sp_record", T.access_ptr(state[8], "rw"), 0 if comm else 1)
-                    if comm or inline_shared:
+                    if dynamic and not comm:
+                        # Keep the first resident producers available for the
+                        # tail even if the communication grid is issued late.
+                        if ticket[words * 32] < 12:
+                            gather(a, sa, tags, queue, bases, prefix, peers, state, rank, nt, slot, ticket)
+                        else:
+                            help_first(a, sa, tags, queue, bases, prefix, peers, state, rank, nt, slot, ticket)
+                            help_second(a, sa, tags, queue, bases, prefix, peers, state, rank, nt, slot, ticket)
+                    elif comm or inline_shared:
                         # The shared CTAs read their independent PTPC input and can
                         # start FC1 immediately. The other CTAs drain all pull tickets.
                         if comm or _bx < routed_blocks:
@@ -246,8 +277,8 @@ def build_pipe(*, compact, grid=153, trace=False, hw=0, comm=False, ces=0, share
                         # Bound compute-side assistance. Long pulls stay on
                         # the communication partition as FC1 starts.
                         help_second(a, sa, tags, queue, bases, prefix, peers, state, rank, nt, slot, ticket)
-                        if stage_weights:
-                            T.call_extern("void", "finish_prestage")
+                    if stage_weights:
+                        T.call_extern("void", "finish_prestage")
                 else:
                     gather(a, sa, tags, queue, bases, prefix, peers, state, rank, nt, slot, ticket)
                 if inline_shared:  # noqa: SIM102 - specialize before lowering the runtime CTA predicate

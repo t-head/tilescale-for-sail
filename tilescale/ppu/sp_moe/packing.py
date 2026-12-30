@@ -21,6 +21,36 @@ def _check(t, device, shape, dtype, align=1):
         raise ValueError(f"Expected contiguous {shape}, {dtype}, alignment {align} on {device}")
 
 
+def interleave_plan(ep, rank, local):
+    """Return the local permutation and the send/receive counts for all-to-all."""
+
+    # The contiguous shard can contain a different number of slots for
+    # each destination. Source order on receive is already logical order.
+    def slots(src, dst):
+        return range((dst - src * local) % ep, local, ep)
+
+    order = [i for dst in range(ep) for i in slots(rank, dst)]
+    send = [len(slots(rank, dst)) for dst in range(ep)]
+    recv = [len(slots(src, rank)) for src in range(ep)]
+
+    return order, send, recv
+
+
+def interleave(weights, group):
+    """Exchange contiguous shards so slot j at rank r owns expert j * EP + r."""
+    order, send, recv = interleave_plan(group.size(), group.rank(), weights[0][0].size(0))
+    order = torch.tensor(order, dtype=torch.int64, device=weights[0][0].device)
+
+    def exchange(x):
+        from torch import distributed as dist
+
+        y = torch.empty_like(x)
+        dist.all_to_all_single(y, x.index_select(0, order), recv, send, group=group)
+        return y
+
+    return tuple(tuple(exchange(x) for x in pair) for pair in weights)
+
+
 def _channels(tensor, first):
     # N128 packets contain two N64 halves. W1 interleaves 32 gate
     # channels and their matching up channels in each half.

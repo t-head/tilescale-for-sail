@@ -21,10 +21,27 @@ class Geometry(NamedTuple):
     intermediate: int
     local: int
     topk: int
-    max_rows: int
+    striped: bool = False
+
+    @property
+    def situ(self):
+        return self.hidden == 2560
+
+    @property
+    def max_rows(self):
+        # All routes may target one rank. Each expert can add one partial tile.
+        return R * MAX_TOKENS * self.topk + 64 * self.local
+
+    @property
+    def input_offset(self):
+        return SP_FC1 + 32 * (self.max_rows // 64)
+
+    @property
+    def state_words(self):
+        return self.input_offset + 16 * (self.max_rows // 64)
 
 
-DSV41 = Geometry(5120, 2304, 24, 6, 50688)
+DSV41 = Geometry(5120, 2304, 24, 6)
 
 FLAG_STRIDE_U32 = 32
 SYM_DISP_FLAG_OFF = 0
@@ -77,8 +94,7 @@ ST_TOTAL = ST_SLOT1 + ST_NUM_C * CS
 # activation packet. Epoch tags let us reuse it without clearing each step.
 SP_CONTROL = 96
 SP_FC1 = ST_TOTAL + SP_CONTROL
-SP_INPUT = SP_FC1 + 32 * (DSV41.max_rows // 64)
-SP_WORDS = SP_INPUT + 16 * (DSV41.max_rows // 64) - ST_TOTAL
+SP_INPUT = DSV41.input_offset
 
 C_DISP_DONE = 0 * CS
 C_PACK_DONE = CS
@@ -90,14 +106,16 @@ C_PROJECT_ROW = 10 * CS
 
 
 @lru_cache(maxsize=4)
-def build_dispatch(hw=0, public_input=True):
+def build_dispatch(hw=0, public_input=True, geometry=DSV41):
     """Pack local inputs and have one CTA per peer publish route counts."""
-    geometry = DSV41
+    striped = geometry.striped
+    experts = R * geometry.local
+    pack = f"ts_public_input<{geometry.hidden}>"
     mode = 1 if hw else 2
     H, e_local, topk = geometry.hidden, geometry.local, geometry.topk
     pitch = route_pitch(geometry)
-    t_max, min_blocks, nw, seg = MAX_TOKENS, 4, 8, 5
-    tok_ctas = (48 if public_input else 0) if hw else 112
+    t_max, min_blocks, nw, seg = MAX_TOKENS, 4, 8, 1 if geometry.situ else 5
+    tok_ctas = ((20 if geometry.situ else 48) if public_input else 0) if hw else 112
     off_recv_cnt, off_src_topk, _, _, _, _, slot_stride, _ = window_layout(geometry)
     source = INTRINSICS + PACK_INPUT + f"\n// mask {hw}\n"
     max_tiles = geometry.max_rows // 64
@@ -113,7 +131,7 @@ def build_dispatch(hw=0, public_input=True):
     off_peers = e_local
     off_tmp = off_peers + R * 2
     sm_u32 = off_tmp + 8
-    length = ST_TOTAL + SP_WORDS
+    length = geometry.state_words
 
     @tilelang.jit(
         target={"kind": "ppu", "arch": "ppu_15"},
@@ -215,7 +233,7 @@ def build_dispatch(hw=0, public_input=True):
                     if wpos < num_tokens * topk:
                         wid = phys_idx_flat[wpos]
                         local_weights[wpos // topk, wpos % topk] = T.if_then_else(
-                            wid >= 0 and wid < 384, in_weights[wpos // topk, wpos % topk], T.float32(0)
+                            wid >= 0 and wid < experts, in_weights[wpos // topk, wpos % topk], T.float32(0)
                         )
                 if bx >= tok_ctas:
                     did_any = 1
@@ -226,9 +244,10 @@ def build_dispatch(hw=0, public_input=True):
                     pi = T.alloc_var("int32", init=tx)
                     while pi < tot_rt:
                         raw = phys_idx_flat[pi]
-                        pe = T.cast(T.if_then_else(raw >= 0 and raw < 384, raw, T.int64(-1)), "int32")
-                        el = pe % e_local
-                        if pe >= 0 and pe // e_local == peer:
+                        pe = T.cast(T.if_then_else(raw >= 0 and raw < experts, raw, T.int64(-1)), "int32")
+                        el = T.if_then_else(striped, pe // R, pe % e_local)
+                        owner = T.if_then_else(striped, pe % R, pe // e_local)
+                        if pe >= 0 and owner == peer:
                             loc = T.call_extern(
                                 "int32",
                                 "ppu_smem_add_i32",
@@ -274,13 +293,13 @@ def build_dispatch(hw=0, public_input=True):
                         if idx % seg == 0 and lane < topk:
                             pe = phys_idx_flat[qt * topk + lane]
                             local_weights[qt, lane] = T.if_then_else(
-                                pe >= 0 and pe < 384,
+                                pe >= 0 and pe < experts,
                                 in_weights[qt, lane],
                                 T.float32(0),
                             )
                         T.call_extern(
                             "void",
-                            "ts_public_input",
+                            pack,
                             T.access_ptr(x_u32[qt, 0], "r"),
                             idx % seg,
                             qt,

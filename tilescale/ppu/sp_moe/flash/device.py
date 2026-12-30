@@ -128,7 +128,7 @@ static __device__ __forceinline__ uint8_t ts_pair(float lo, float hi) {
     return bits;
 }
 
-// A warp packs ten input chunks. Each lane pair produces a 16-byte block
+// A warp packs 512-element input chunks. Each lane pair produces a 16-byte block
 // and a UE8M0 scale byte.
 template <int Segments, int Chunks = 5>
 static __device__ __forceinline__ void ts_pack_input(const void* x, uint64_t row,
@@ -166,13 +166,14 @@ static __device__ __forceinline__ void ts_pack_input(const void* x, uint64_t row
 
 // Preserve the FP4SPSymmBuffer public views on the specialized SP path.
 // The dummy BF16 tensor identifies a prepacked replay without a host flag.
+template<int H>
 static __device__ __forceinline__ void ts_public_input(
     const void* src, int segment, int t, const int* ports) {
     const auto* ptr = reinterpret_cast<const uint64_t*>(ports);
-    uint64_t values = ptr[0] + t * 2560ull;
-    uint64_t sf = ptr[1] + t * 160ull;
-    if (uint64_t(src) != ptr[2] + t * 10240ull)
-        ts_pack_input<5,10>(src,values,segment,sf);
+    uint64_t values = ptr[0] + t * (H / 2ull);
+    uint64_t sf = ptr[1] + t * (H / 32ull);
+    if (uint64_t(src) != ptr[2] + t * (2ull * H))
+        ts_pack_input<H == 2560 ? 1 : 5,H/512>(src,values,segment,sf);
 }
 """
 )
@@ -194,6 +195,11 @@ static __device__ __forceinline__ uint8_t ts_pair(float lo, float hi) {
 // The two adjacent accumulators belong to the same lane.
 static __device__ __forceinline__ float ts_gate(const float* p) {
     float g = p[0], u = p[1];
+#ifdef SP_SITU
+    float gg = __ppu_sgmdf(.5f * g) * 2.f - 1.f;
+    float uu = __ppu_sgmdf(.08f * u) * 2.f - 1.f;
+    return (100.f * gg) * (__ppu_sgmdf(g) * uu);
+#else
 #ifdef SP_CLAMP
     constexpr float limit = SP_CLAMP;
 #else
@@ -202,6 +208,7 @@ static __device__ __forceinline__ float ts_gate(const float* p) {
     g = fminf(g, limit);
     u = fmaxf(-limit, fminf(u, limit));
     return (g * __ppu_sgmdf(g)) * u;
+#endif
 }
 
 // T.copy materializes row-major BF16. A 512B warp store consumes four
@@ -247,12 +254,17 @@ static __device__ __forceinline__ void sp_linear(char* dst,const char* src) {
 static __device__ __forceinline__ void prestage_weights(void* sm, const void* w, int job) {
     const int warp = threadIdx.x / 32;
     if (warp == 1 || warp == 2) {
-        int offset = (warp - 1) * 8320;
+        int offset = (warp - 1) * (TS_COMPACT ? 8320 : 8192);
 #pragma unroll
         for (int p = 0; p < 3; ++p) {
             auto dst = static_cast<char*>(sm) + p * STRIDE + 4096 + offset;
-            auto src = static_cast<const char*>(w) + (job * 40 + p) * 16640ll + offset;
+#ifdef SP_SITU
+            auto src = static_cast<const char*>(w) + (job * (TS_HIDDEN / 128) + p) * 16384ll;
+            sp_linear<128,64>(dst, src + offset);
+#else
+            auto src = static_cast<const char*>(w) + (job * (TS_HIDDEN / 128) + p) * 16640ll + offset;
             sp_linear<130,64>(dst, src);
+#endif
         }
     }
     tl::cp_async_commit();
@@ -275,16 +287,26 @@ static __device__ __forceinline__ void ts_load_stage(void* aa, void* bb, void* a
     int tx = threadIdx.x;
     int warp = __ppu_read_firstlane(tx / 32);
     if (warp == 0) {
-        // The five FC1 input packets are written in separate planes.
-        // Eight consecutive K128 groups fit in each 512-byte plane.
-        if constexpr (K == 5120 && !SP_ROW_MAJOR)
-            tl::aiu_load(static_cast<char*>(aa), a, 512, m * 5, 64, height, 512,
-                         (p % 8) * 64, row + (p / 8) * m, 1, tl::AiuPrefetch::kLLC128B);
+        // Five planes hold four or eight K128 groups apiece. FC2 uses
+        // row-major data even when both projections have the same K.
+        if constexpr (TS_SPLIT && N == 2*TS_INTERMEDIATE)
+            tl::aiu_load(static_cast<char*>(aa), a, K / 10, m * 5, 64, height, K / 10,
+                         (p % (K/640)) * 64, row + (p / (K/640)) * m, 1, tl::AiuPrefetch::kLLC128B);
         else
             tl::aiu_load(static_cast<char*>(aa), a, K / 2, m, 64, height, K / 2,
                          p * 64, row, 1, tl::AiuPrefetch::kLLC128B);
     }
     constexpr int stripe = columns / 2;
+#ifdef SP_SITU
+    // Full exponent panels use one transfer for both K64 scale planes.
+    const long long tile = (e * (N / 256) + col / 256) * (K / 128) + p;
+    if ((warp == 1 || warp == 2) && !preloaded) {
+        int offset = (warp - 1) * 8192;
+        sp_linear<128,64>(static_cast<char*>(bb)+offset, static_cast<const char*>(w)+tile*16384+offset);
+    }
+    if (warp == 3)
+        sp_linear<16,64>(static_cast<char*>(bsf), static_cast<const char*>(sw)+tile*1024);
+#else
     if constexpr (TS_COMPACT) {
         // In the compact format each 16,640 B panel carries all four
         // N64 warp groups and 256 B of lossless exponent deltas.
@@ -304,14 +326,16 @@ static __device__ __forceinline__ void ts_load_stage(void* aa, void* bb, void* a
         tl::aiu_load(dst, src + (p < 3 ? 0 : N * 192), pitch, N, 64, stripe,
                      pitch, (p < 3 ? p : p - 3) * 64, col + shift, 1);
     }
+#endif
     if (tx < M / 4) {
         int index = row + tx % (M / 8) * 8;
         int plane = p * 2 + tx / (M / 8);
-        int offset = TS_SPLIT && K == 5120 ? (index & -16)*80 + plane*16 + (index & 15) : plane*m + index;
+        int offset = TS_SPLIT && N == 2 * TS_INTERMEDIATE ? (index & -16)*(K/64) + plane*16 + (index & 15) : plane*m + index;
         tl::cp_async_gs<16>(
             static_cast<uint16_t*>(asf) + tx % (M / 8) * 8 + tx / (M / 8) * 64,
             static_cast<const uint16_t*>(sa) + offset);
     }
+#ifndef SP_SITU
     constexpr int copies = columns / 8;
     int si = threadIdx.x;
     if (!TS_COMPACT && unsigned(si) < 2 * copies) {
@@ -320,6 +344,7 @@ static __device__ __forceinline__ void ts_load_stage(void* aa, void* bb, void* a
                                 (e * (K / 64) + p * 2 + si / copies) * N + col +
                                 (si % copies) * 8);
     }
+#endif
     tl::cp_async_commit();
 }
 
@@ -562,7 +587,7 @@ static __device__ __forceinline__ void dn_inner(
         }
     }
     __syncthreads();
-#if TS_COMPACT
+#if TS_COMPACT || defined(SP_SITU)
 #pragma unroll 2
 #else
 #pragma unroll 1

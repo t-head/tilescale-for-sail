@@ -101,6 +101,27 @@ class SPContracts(unittest.TestCase):
         ):
             self.assertFalse(partitioned_fp8(replace(self.ds, **{field: value}), 2, "ZW-M890P"))
 
+    def test_situ(self):
+        shape = Shape(16, 640, 512, 10, 2560, 2560)
+
+        def select(s, t, shared=False):
+            return select_schedule(s, t, activation="situ", activation_clamp=None, compact=(False, False), shared=shared)
+
+        self.assertEqual(shape.local_experts, 40)
+        self.assertEqual(select(shape, 160).backend, "flash_hw")
+        self.assertEqual(select(shape, 160, True).backend, "flash_hw")
+        self.assertEqual(select(replace(shape, capacity=128), 128).backend, "flash_hw")
+        for t in (0, 1, 159, 192, 512):
+            self.assertEqual(select(shape, t).backend, "flash_wave")
+        from tilescale.ppu.sp_moe.schedule import partitioned_fp8
+
+        self.assertFalse(partitioned_fp8(shape, 2, "M890P"))
+        for field, value in (("capacity", 513), ("topk", 8), ("hidden", 5120), ("experts", 384), ("ep", 8)):
+            with self.assertRaises(ValueError):
+                select(replace(shape, **{field: value}), 160)
+        with self.assertRaises(ValueError):
+            select_schedule(shape, 160, activation="situ", activation_clamp=10)
+
     def test_dynamic_height(self):
         shape = Shape(16, 128, 1024, 8, 1536, 384)
         for t, rows in [(0, 16), (12, 16), (13, 32), (24, 32), (25, 64), (1024, 64)]:
@@ -129,7 +150,28 @@ class SPContracts(unittest.TestCase):
         base = Path(os.environ["SP_MOE_REFERENCE"]) / "sp_moe"
 
         def functions(f):
-            return {v.name: ast.dump(v.args) for v in ast.walk(ast.parse(f.read_text())) if isinstance(v, ast.FunctionDef)}
+            result = {}
+            for v in ast.walk(ast.parse(f.read_text())):
+                if not isinstance(v, ast.FunctionDef):
+                    continue
+                a = v.args
+                if root in f.parents:
+                    # The extra options must be keyword-only and preserve default behavior.
+                    extra = {
+                        "get_symm_buffer_for_fp4_sp_moe": ("expert_layout", "shared_shape"),
+                        "__init__": ("expert_layout", "shared_shape"),
+                        "fp4_fp4_sp_moe": ("shared_input", "shared_output"),
+                    }.get(v.name)
+                    if extra:
+                        self.assertEqual(tuple(k.arg for k in a.kwonlyargs[-2:]), extra)
+                        self.assertEqual(
+                            [ast.literal_eval(n) for n in a.kw_defaults[-2:]],
+                            [None, None] if extra[0] == "shared_input" else ["contiguous", None],
+                        )
+                        del a.kwonlyargs[-2:]
+                        del a.kw_defaults[-2:]
+                result[v.name] = ast.dump(a)
+            return result
 
         root = Path(sys.modules["tilescale.ppu.sp_moe"].__file__).parent
         ours = functions(root / "api.py") | functions(root / "packing.py")

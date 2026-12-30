@@ -27,14 +27,14 @@ class _Layout:
     size: int
 
     @classmethod
-    def make(cls, s, fp8=False):
+    def make(cls, s, fp8=False, situ=False):
         pos = 256 * s.ep
         offsets = []
         for n in (
-            s.capacity * s.hidden if fp8 else (512 if s.flash else s.capacity) * s.hidden // 2,
-            # The Flash gather reads 256 bytes per warp and uses 160.
-            # Keep the last load inside the scale region, clear of route IDs.
-            s.capacity * 4 if fp8 else s.capacity * s.hidden // 32 + (96 if s.flash else 0),
+            s.capacity * s.hidden if fp8 else (512 if s.flash or situ else s.capacity) * s.hidden // 2,
+            # The last Flash warp reads 256 bytes including its scale tail.
+            # Keep this read clear of the following expert IDs.
+            s.capacity * 4 if fp8 else s.capacity * s.hidden // 32 + (256 - s.hidden // 32 if s.flash or situ else 0),
             8 * s.slots,
             4 * s.slots,
             8 * s.ep * (s.slots + 2 * s.local_experts) if fp8 and s.flash else 4 * s.slots,
@@ -103,8 +103,9 @@ class _Projection(tuple):
 
 
 def transform_weights_for_fp4_sp_moe(l1_weights, l2_weights, activation="swiglu"):
-    if activation != "swiglu":
-        raise ValueError("SP W4A4 requires SwiGLU")
+    """Pack experts already owned by this rank. Use buffer.pack_weights for redistribution."""
+    if activation not in ("swiglu", "situ"):
+        raise ValueError("Expected SwiGLU or SiTU")
     for pair in (l1_weights, l2_weights):
         if not isinstance(pair, (tuple, list)) or len(pair) != 2 or not all(isinstance(t, torch.Tensor) for t in pair):
             raise ValueError("Expected two (values, scales) pairs")
@@ -115,6 +116,8 @@ def transform_weights_for_fp4_sp_moe(l1_weights, l2_weights, activation="swiglu"
     local, h, half = l2_weights[0].shape
     i = 2 * half
     check_dimensions(h, i)
+    if activation == "situ" and (local, h, i) != (40, 2560, 2560):
+        raise ValueError("SiTU requires 40 local experts with H=I=2560")
     if local < 1 or torch.cuda.is_current_stream_capturing():
         raise ValueError("Pack nonempty expert weights outside graph capture")
     device = torch.device("cuda", torch.cuda.current_device())
@@ -125,15 +128,27 @@ def transform_weights_for_fp4_sp_moe(l1_weights, l2_weights, activation="swiglu"
         _check(pair[1], device, (local, n, k // 32), torch.uint8)
         matrix = repack_matrix(prepare_matrix(pair, local, n, k, first))
         full.append(matrix)
-        packed.append(compact_matrix(*matrix))
+        if activation == "situ":
+            from .flash.packets import pack_panel
+
+            # Preserve all K32 exponents, even for wide scale distributions.
+            w, sf = matrix
+            sf = sf.view(local, k // 128, 2, n // 256, 256).permute(0, 3, 1, 2, 4).contiguous()
+            packed.append((pack_panel(w), sf))
+        else:
+            packed.append(compact_matrix(*matrix))
     mixed = (local, h, i) == (24, 5120, 2304) and (packed[0][1].size(1) == 1) != (packed[1][1].size(1) == 1)
     return tuple(_Projection(p, f if mixed and p[1].size(1) == 1 else None) for p, f in zip(packed, full))
 
 
-def _unpack(pair, local, n, k, device):
+def _unpack(pair, local, n, k, device, situ=False):
     if not isinstance(pair, (tuple, list)) or len(pair) != 2 or not all(isinstance(t, torch.Tensor) for t in pair):
         raise ValueError("Expected two transformed weight tensors")
     values, sf = pair
+    if situ:
+        _check(values, device, (local, n, k // 2), torch.uint8, 128)
+        _check(sf, device, (local, n // 256, k // 128, 2, 512), torch.uint8, 128)
+        return values.view(torch.int8), sf.view(torch.uint16).view(local, k // 64, n)
     short = sf.dtype == torch.int32
     _check(values, device, (local, n, k // 2 + (k // 128 if short else 0)), torch.uint8, 128)
     _check(sf, device, (local, 1, n // 256) if short else (local, k // 64, n * 2), torch.int32 if short else torch.uint8, 16)
@@ -156,13 +171,26 @@ class _Workspace:
         *,
         cache_dir=None,
         shared_fp8_fp8_ptpc=None,
+        expert_layout="contiguous",
+        shared_shape=None,
     ):
-        if shared_fp8_fp8_ptpc is None:
+        self._block = None
+        self.activation = activation
+        if expert_layout not in ("contiguous", "interleaved") or (expert_layout == "interleaved" and activation != "situ"):
+            raise ValueError("Expected contiguous experts, or interleaved SiTU experts")
+        if num_shared_experts not in (0, 1):
+            raise ValueError("Expected zero or one shared expert")
+        if activation == "situ":
+            if self._fp8 or shared_fp8_fp8_ptpc or bool(num_shared_experts) != (shared_shape is not None):
+                raise ValueError("SiTU requires W4A4 and an explicit shape for an optional Block FP8 expert")
+        elif shared_shape is not None:
+            raise ValueError("Independent Block FP8 requires SiTU")
+        elif shared_fp8_fp8_ptpc is None:
             shared_fp8_fp8_ptpc = bool(num_shared_experts)
-        if num_shared_experts not in (0, 1) or bool(num_shared_experts) != shared_fp8_fp8_ptpc:
+        if activation != "situ" and bool(num_shared_experts) != shared_fp8_fp8_ptpc:
             raise ValueError("Expected zero or one FP8 PTPC shared expert")
-        if activation != "swiglu":
-            raise ValueError("Only SwiGLU is supported")
+        if activation not in ("swiglu", "situ"):
+            raise ValueError("Expected SwiGLU or SiTU")
         if type(num_max_tokens_per_rank) is not int:
             raise ValueError("Invalid capacity")
         if not dist.is_initialized() or torch.cuda.is_current_stream_capturing():
@@ -173,6 +201,9 @@ class _Workspace:
         s = self.shape = Shape(
             self.group.size(), index(num_experts), num_max_tokens_per_rank, index(num_topk), index(hidden), index(intermediate_hidden)
         )
+        if activation == "situ":
+            select_schedule(s, 0, activation=activation, activation_clamp=None)  # Validate before mapping any peer memory.
+        self.expert_layout = expert_layout
         if self._fp8 and s.max_tiles * max(s.hidden // 64, s.intermediate // 32) >= 2**31:
             raise ValueError("W4A8 projection grid exceeds signed job limits")
         self.num_experts, self.num_topk, self.hidden, self.intermediate_hidden = s.experts, s.topk, s.hidden, s.intermediate
@@ -188,7 +219,11 @@ class _Workspace:
             raise ValueError("Expected 1..9 dispatch CEs")
         self.cache_dir = cache_dir
         configs = [None] * s.ep
-        dist.all_gather_object(configs, (s, self._fp8, self.num_shared_experts, self.dispatch_ces, self._hw8), group=self.group)
+        dist.all_gather_object(
+            configs,
+            (s, self._fp8, self.num_shared_experts, self.dispatch_ces, self._hw8, activation, expert_layout, shared_shape),
+            group=self.group,
+        )
         if not all(c == configs[0] for c in configs):
             raise ValueError("SP workspace shape or partition mismatch")
         self._trace = bool(int(os.getenv("SP_MOE_VERIFY_MASK", "0")))
@@ -196,12 +231,16 @@ class _Workspace:
         self._loaded = {}
         self.schedule = None
         self._flash = None
-        layout = self.layout = _Layout.make(s, self._fp8)
-        flash = s.flash and not self._fp8
+        situ = activation == "situ"
+        layout = self.layout = _Layout.make(s, self._fp8, situ)
+        flash = (s.flash or situ) and not self._fp8
+        geometry = (
+            flash_layout.Geometry(s.hidden, s.intermediate, s.local_experts, s.topk, expert_layout == "interleaved") if flash else None
+        )
         self._offsets = (layout.x, layout.x_sf, layout.ids, layout.scores, layout.returns)
         # Append the generic/public region to the Flash window when both
         # schedules may be selected. A single peer lookup then covers both.
-        self._start = flash_layout.window_layout(flash_layout.DSV41)[-1] if flash else 0
+        self._start = flash_layout.window_layout(geometry)[-1] if flash else 0
         self._ipc = Mnnvl64SymmetricWindow(
             self._device, self._start + layout.size, ep_rank=self.rank_idx, ep_world=s.ep, ep_group=self.group
         )
@@ -220,7 +259,12 @@ class _Workspace:
             else:
                 self.x = view(layout.x, torch.uint8, s.capacity, s.hidden // 2)
                 self.x_sf = view(layout.x_sf, torch.uint8, s.capacity, s.hidden // 32)
-            if self.num_shared_experts:
+            if shared_shape is not None:
+                from .block_fp8 import BlockFP8
+
+                self._block = BlockFP8(s.capacity, shared_shape, self._device, self.dispatch_ces, self._trace)
+                self._placement = self._block.placement if self._trace else None
+            elif self.num_shared_experts:
                 self.shared_x, self.shared_x_sf, *scratch = self._fp8_buffers(s.capacity, True)
                 self._shared_scratch = tuple(scratch)
                 if not self._hw8:
@@ -246,7 +290,7 @@ class _Workspace:
                 # The last word in the CE scratch area records the active return
                 # layout on device. Graph replay bypasses Python schedule selection.
                 ports.append(self._state[-1].data_ptr())
-                self._flash = FlashExperts(s, self.rank_idx, self._ipc, ports, self._trace)
+                self._flash = FlashExperts(geometry, self.rank_idx, self._ipc, ports, self._trace)
             if self._fp8:
                 self._allocate()
             if self._hw8 or (s.flash and self.num_shared_experts and not self._fp8):
@@ -326,17 +370,27 @@ class _Workspace:
             return self.returns
         flash = self._flash
         slot = int(flash.state[0].item()) & 1
-        *_, off, _, stride, size = flash_layout.window_layout(flash_layout.DSV41)
+        *_, off, _, stride, size = flash_layout.window_layout(flash.geometry)
         byte = 4 * (flash_layout.SYM_HEADER + off + slot * stride)
         return _view(flash.ipc, size)[byte : byte + self.returns.nbytes].view(torch.bfloat16).view_as(self.returns)
 
     def _forward(self, y, l1, l2, taken, x, ids, scores, limit, shared_args=None):
         s = self.shape
         h, i = s.hidden, s.intermediate
-        fc1, fc2 = _unpack(l1, s.local_experts, 2 * i, h, self._device), _unpack(l2, s.local_experts, h, i, self._device)
+        situ = self.activation == "situ"
+        fc1 = _unpack(l1, s.local_experts, 2 * i, h, self._device, situ)
+        fc2 = _unpack(l2, s.local_experts, h, i, self._device, situ)
         compact = fc1[1].size(1) == 1, fc2[1].size(1) == 1
         t = y.size(0)
-        plan = select_schedule(s, t, compact=compact, activation_clamp=limit, comm_ces=self._ces, shared=shared_args is not None)
+        plan = select_schedule(
+            s,
+            t,
+            compact=compact,
+            activation_clamp=limit,
+            comm_ces=self._ces,
+            shared=shared_args is not None,
+            activation=self.activation,
+        )
         if plan.backend.startswith("flash"):
             self._special(plan, y, x, ids, scores, fc1, fc2, taken, l1, l2, compact, shared_args)
             self.schedule = plan
@@ -405,7 +459,7 @@ class _Workspace:
         words = a.state[8:20].cpu().view(3, 4).tolist()
         masks = [sum((word & 0xFFFFFFFF) << (32 * j) for j, word in enumerate(row)) for row in words]
         shared = 0
-        if self.num_shared_experts and self._placement is not None:
+        if getattr(self, "_placement", None) is not None:
             shared = sum((v & 0xFFFFFFFF) << (j * 32) for j, v in enumerate(self._placement[12:16].tolist()))
         return masks[0], masks[1], 0, shared
 
@@ -420,16 +474,33 @@ class _Workspace:
         for name in ("_items", "_ordered", "_queue", "_tags", "_weights", "_state"):
             setattr(self, name, None)
         self._shared_scratch = ()
-        self._shared_pipeline = self.shared_x = self.shared_x_sf = None
+        self._block = self._shared_pipeline = self.shared_x = self.shared_x_sf = None
         self._work_streams = self._credits = self._placement = self._lut = None
         self._plan = self.group = self.buffer = self._peers = None
         self.x = self.x_sf = self.topk_idx = self.topk_weights = self.returns = None
 
 
 class FP4SPSymmBuffer(_Workspace):
-    """Routed MXFP4 activations and optional dense PTPC expert."""
+    """W4A4 workspace with either a PTPC residual or an independent Block FP8 expert."""
 
     _fp8 = False
+
+    def pack_weights(self, l1_weights, l2_weights):
+        """Pack per-rank contiguous checkpoint shards. Interleaving is collective."""
+
+        def pack():
+            weights = transform_weights_for_fp4_sp_moe(l1_weights, l2_weights, self.activation)
+            s = self.shape
+            for pair, n, k in ((weights[0], 2 * s.intermediate, s.hidden), (weights[1], s.hidden, s.intermediate)):
+                _unpack(pair, s.local_experts, n, k, self._device, self.activation == "situ")
+            return weights
+
+        if self.expert_layout == "contiguous":
+            return pack()
+        from ..runtime.group import collectively
+        from .packing import interleave
+
+        return interleave(collectively(self.group, pack), self.group)
 
 
 class SPSymmBuffer(_Workspace):
@@ -500,7 +571,17 @@ def get_symm_buffer_for_fp4_sp_moe(
     *,
     cache_dir=None,
     shared_fp8_fp8_ptpc=None,
+    expert_layout="contiguous",
+    shared_shape=None,
 ):
+    """Create a W4A4 workspace outside graph capture.
+
+    For EP16 SiTU (4/25), choose expert_layout="interleaved" to assign
+    logical ID e to rank e % 16, local slot e // 16. Use a PPU process
+    group and call buffer.pack_weights() collectively on contiguous shards.
+    Set num_shared_experts=1 and shared_shape=(hidden, intermediate) to
+    allocate a separate Block FP8 path with its own input and output.
+    """
     return FP4SPSymmBuffer(
         group,
         num_experts,
@@ -512,6 +593,8 @@ def get_symm_buffer_for_fp4_sp_moe(
         num_shared_experts,
         cache_dir=cache_dir,
         shared_fp8_fp8_ptpc=shared_fp8_fp8_ptpc,
+        expert_layout=expert_layout,
+        shared_shape=shared_shape,
     )
 
 
@@ -557,7 +640,17 @@ def fp4_fp4_sp_moe(
     shared_recipe=None,
     *,
     routed_inputs=None,
+    shared_input=None,
+    shared_output=None,
 ):
+    """Write the routed result to y. SiTU requires activation_clamp=None.
+
+    For an independent shared expert, supply BF16 shared_input and
+    shared_output [T, shared_hidden]. Each shared weight pair consists of
+    E4M3 [1,N,K] and FP32 scales [1,N/128,K/128]. Shared FC1 contains gate
+    followed by up. The shared output is written separately, without a sum.
+    Warm up each shape and call mode before graph capture.
+    """
     return _decode(
         False,
         y,
@@ -573,6 +666,8 @@ def fp4_fp4_sp_moe(
         shared_l2_weights,
         shared_recipe,
         routed_inputs,
+        shared_input,
+        shared_output,
     )
 
 
@@ -625,6 +720,8 @@ def _decode(
     shared_l2_weights,
     shared_recipe,
     routed_inputs,
+    shared_input=None,
+    shared_output=None,
 ):
     b = sym_buffer
     expected = SPSymmBuffer if fp8_mode else FP4SPSymmBuffer
@@ -636,11 +733,15 @@ def _decode(
         raise TypeError("fast_math must be a Python bool")
     shared = shared_l1_weights is not None or shared_l2_weights is not None
     if shared_recipe is not None or (shared and not b.num_shared_experts):
-        raise ValueError("Expected shared_recipe=None and a PTPC workspace for shared weights")
+        raise ValueError("Expected shared_recipe=None and a workspace with a shared expert")
     if not isinstance(recipe, (tuple, list)) or len(recipe) != 3 or not all(type(v) is int for v in recipe) or tuple(recipe) != (1, 1, 32):
         raise ValueError("Expected recipe (1, 1, 32)")
-    if activation != "swiglu":
-        raise ValueError("Only SwiGLU is supported")
+    if activation != b.activation:
+        raise ValueError("Activation must match the workspace")
+    if activation == "situ" and activation_clamp is not None:
+        raise ValueError("SiTU does not use activation_clamp")
+    if (shared_input is not None or shared_output is not None) and not (shared and b._block is not None):
+        raise ValueError("Independent shared input/output require Block FP8 weights")
     clamp = check_clamp(activation_clamp)
     s, device = b.shape, b._device
     if torch.cuda.current_device() != device.index or not isinstance(y, torch.Tensor) or y.ndim != 2 or y.size(0) > s.capacity:
@@ -665,7 +766,28 @@ def _decode(
         raise ValueError("Output overlap with routing metadata")
     _check(ids, device, (t, s.topk), torch.int64)
     _check(scores, device, (t, s.topk), torch.float32)
+    if b._trace:
+        if b._flash is not None:
+            b._flash.state[8:24].zero_()
+        if getattr(b, "_placement", None) is not None:
+            b._placement.zero_()
     branch = dense = refill = None
+    if shared and b._block is not None:
+        b._block.check(t, shared_input, shared_output, shared_l1_weights, shared_l2_weights)
+        if any(
+            _overlap(shared_output, v)
+            for v in (y, x, ids, scores, stats, shared_input, b.buffer, *shared_l1_weights, *shared_l2_weights, *l1_weights, *l2_weights)
+            if isinstance(v, torch.Tensor)
+        ):
+            raise ValueError("Shared output aliases live storage")
+        if any(_overlap(shared_input, v) for v in (y, stats, b.buffer) if v is not None):
+            raise ValueError("Shared input aliases writable storage")
+        branch = b._block.launch(shared_input, shared_output, shared_l1_weights, shared_l2_weights)
+        try:
+            return b._forward(y, l1_weights, l2_weights, stats, x, ids, scores, clamp)
+        finally:
+            if branch is not None:
+                torch.cuda.current_stream().wait_stream(branch)
     if shared:
         from . import fp8
 
@@ -673,11 +795,6 @@ def _decode(
         dense = (packing.validate(shared_l1_weights, 2 * i, h, device), packing.validate(shared_l2_weights, h, i, device))
         _check(b.shared_x, device, (s.capacity, h), torch.float8_e4m3fn)
         _check(b.shared_x_sf, device, (s.capacity, 1), torch.float32)
-    if b._trace:
-        if b._flash is not None:
-            b._flash.state[8:24].zero_()
-        if getattr(b, "_placement", None) is not None:
-            b._placement.zero_()
     if b._hw8:
         from . import partition
 
