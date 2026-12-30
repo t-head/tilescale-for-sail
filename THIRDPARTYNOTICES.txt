@@ -1,5 +1,11 @@
 TileScale for SAIL PPU
 ----------------------
+The EP16 SP-MoE kernels in tilescale/ppu/sp_moe/partition adapt device
+primitives from t-head/sp-moe (85adcbeb7677403936b63824e04c9edbe52ee962,
+MIT, LICENSES/sp-moe.txt). TileScale provides the launch and scheduling
+code. The SP-MoE MXFP4 kernels retain the vLLM copyright and Apache-2.0
+notices (LICENSES/RSInfer.txt).
+
 The distributed kernels and examples are adapted from TileScale for PPU
 (MIT, T-Head). The EP64 operators in tilescale/ppu/ep64 include code adapted
 from RSInfer PPU revision 5fb6905a937208b5b4ea9b1db6ba6732ebe481b1 under
